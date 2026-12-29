@@ -160,6 +160,9 @@ impl VodSplitterApp {
             (_, field) => {
                 let multiline = field == Field::SetNames;
                 self.input_mut(field).handle_key(ks, multiline, cx);
+                if field == Field::Welcome {
+                    self.sync_onboarding_bracket();
+                }
             }
         }
         if self.active_field == Some(Field::SetNames) {

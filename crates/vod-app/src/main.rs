@@ -36,7 +36,9 @@ use vod_core::model::{Edge, EditorModel, Selection};
 use vod_core::ocr::read_game_players;
 use vod_core::player::VideoPlayer;
 use vod_core::scan::{ScanResult, scan_video};
-use vod_core::startgg::{align_games_to_bracket, apply_aligned_sets, fetch_bracket};
+use vod_core::startgg::{
+    StartGgBracket, align_games_to_bracket, apply_aligned_sets, fetch_bracket,
+};
 use vod_core::store::{Appearance, Store, video_id};
 use vod_core::types::{
     BgraFrame, ExportFile, ExportJob, ExportState, Game, Media, Project, RecentItem, ScanProgress,
@@ -88,6 +90,11 @@ type StartGgOutcome = Result<Matched, String>;
 enum StartGgTask {
     Running,
     Done(StartGgOutcome),
+}
+
+enum BracketPreviewTask {
+    Running,
+    Done(String, Result<StartGgBracket, String>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -148,6 +155,11 @@ struct VodSplitterApp {
     onboarding_video: Option<PathBuf>,
     onboarding_size: u64,
     onboarding_url: TextInput,
+    /// Pre-fetched Start.gg bracket preview for the welcome screen (also reused during match).
+    onboarding_bracket: Option<StartGgBracket>,
+    onboarding_bracket_url: Option<String>,
+    onboarding_bracket_err: Option<String>,
+    onboarding_bracket_task: Option<Arc<Mutex<BracketPreviewTask>>>,
 
     // Text fields
     active_field: Option<Field>,
@@ -264,6 +276,10 @@ impl VodSplitterApp {
             onboarding_video: None,
             onboarding_size: 0,
             onboarding_url: TextInput::default(),
+            onboarding_bracket: None,
+            onboarding_bracket_url: None,
+            onboarding_bracket_err: None,
+            onboarding_bracket_task: None,
             active_field: None,
             field_dragging: None,
             rename_input: TextInput::default(),
@@ -536,6 +552,32 @@ impl VodSplitterApp {
             dirty = true;
         }
 
+        // 5b. Sync background Start.gg bracket preview on the Welcome screen
+        let mut preview_done = None;
+        if let Some(task) = &self.onboarding_bracket_task {
+            if let Ok(guard) = task.try_lock() {
+                if let BracketPreviewTask::Done(url, res) = &*guard {
+                    preview_done = Some((url.clone(), res.clone()));
+                }
+            }
+        }
+        if let Some((url, res)) = preview_done {
+            self.onboarding_bracket_task = None;
+            if self.onboarding_url.value().trim() == url {
+                match res {
+                    Ok(bracket) => {
+                        self.onboarding_bracket = Some(bracket);
+                        self.onboarding_bracket_err = None;
+                    }
+                    Err(e) => {
+                        self.onboarding_bracket = None;
+                        self.onboarding_bracket_err = Some(e);
+                    }
+                }
+            }
+            dirty = true;
+        }
+
         if let Some(s) = &self.status {
             if s.tone != Tone::Error && s.at.elapsed() > STATUS_TTL {
                 self.status = None;
@@ -601,6 +643,45 @@ impl VodSplitterApp {
     fn set_onboarding_video(&mut self, path: PathBuf) {
         self.onboarding_size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
         self.onboarding_video = Some(path);
+        // Move focus straight into the Start.gg link field when empty so pasting is one Cmd+V.
+        if self.onboarding_url.value().trim().is_empty() {
+            self.active_field = Some(Field::Welcome);
+        }
+    }
+
+    pub(crate) fn sync_onboarding_bracket(&mut self) {
+        let url = self.onboarding_url.value().trim().to_string();
+        if self.onboarding_bracket_url.as_deref() == Some(url.as_str()) {
+            return;
+        }
+        self.onboarding_bracket = None;
+        self.onboarding_bracket_err = None;
+        self.onboarding_bracket_task = None;
+        if !welcome::link_ready(&url) {
+            self.onboarding_bracket_url = None;
+            return;
+        }
+        self.onboarding_bracket_url = Some(url.clone());
+        if cfg!(test) {
+            return;
+        }
+        let task = Arc::new(Mutex::new(BracketPreviewTask::Running));
+        self.onboarding_bracket_task = Some(Arc::clone(&task));
+        std::thread::spawn(move || {
+            let res = fetch_bracket(&url);
+            if let Ok(mut guard) = task.lock() {
+                *guard = BracketPreviewTask::Done(url, res);
+            }
+        });
+    }
+
+    pub(crate) fn clear_onboarding_link(&mut self, cx: &mut Context<Self>) {
+        self.onboarding_url.clear();
+        self.onboarding_bracket = None;
+        self.onboarding_bracket_url = None;
+        self.onboarding_bracket_err = None;
+        self.onboarding_bracket_task = None;
+        cx.notify();
     }
 
     fn on_welcome(&self) -> bool {
@@ -611,12 +692,19 @@ impl VodSplitterApp {
         let Some(path) = self.onboarding_video.clone() else {
             return;
         };
-        if self.onboarding_url_blocks() {
+        let Some(url) = self.onboarding_link() else {
             return;
-        }
+        };
         self.blur_field();
-        let url = self.onboarding_link();
-        self.open_video(path, url, cx);
+        self.open_video(path, Some(url), cx);
+    }
+
+    pub(crate) fn start_onboarding_video_only(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.onboarding_video.clone() else {
+            return;
+        };
+        self.blur_field();
+        self.open_video(path, None, cx);
     }
 
     /// The typed bracket link, when it can be matched.
@@ -1174,10 +1262,18 @@ impl VodSplitterApp {
         self.startgg_task = Some(Arc::clone(&task));
         self.startgg_snapshot = games_in.clone();
         self.status = None;
+        let cached_bracket = self
+            .onboarding_bracket
+            .as_ref()
+            .filter(|_| self.onboarding_bracket_url.as_deref() == Some(url.as_str()))
+            .cloned();
 
         std::thread::spawn(move || {
             let outcome = (|| -> StartGgOutcome {
-                let bracket = fetch_bracket(&url)?;
+                let bracket = match cached_bracket {
+                    Some(b) => b,
+                    None => fetch_bracket(&url)?,
+                };
                 let ocr = read_game_players(&ff, &path, &media, &games_in);
                 let mut games = games_in;
                 for (g, o) in games.iter_mut().zip(ocr.iter()) {

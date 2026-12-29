@@ -1,4 +1,4 @@
-//! Welcome form (VOD and optional bracket) and scan progress.
+//! Welcome form (side-by-side tandem VOD + Start.gg bracket) and scan progress.
 
 use gpui::{
     AnyElement, Context, ExternalPaths, FontWeight, MouseButton, MouseDownEvent, div, prelude::*,
@@ -9,16 +9,15 @@ use vod_core::types::{RecentItem, ScanProgress, format_hms};
 
 use crate::icons::{self, icon};
 use crate::popover::Field;
-use crate::theme::{CONTROL, DISPLAY, LEAD, META, ROW, SHEET_TITLE, Theme, TypeExt};
+use crate::theme::{CONTROL, DISPLAY, LEAD, META, RIBBON_NUM, ROW, SHEET_TITLE, Theme, TypeExt};
 use crate::widgets::{
     count, figures, format_bytes, hairline, icon_button, lead, primary_button, progress_line,
-    text_action,
+    pulsing_dot, text_action,
 };
 use crate::{Tone, VodSplitterApp, file_name};
 
 pub const BAD_LINK: &str = "That isn't an event or bracket link.";
-const COLUMN_W: f32 = 560.0;
-const LABEL_W: f32 = 96.0;
+const COLUMN_W: f32 = 580.0;
 
 /// A Start.gg link that names an event or a bracket, which is what a match needs.
 pub fn link_ready(url: &str) -> bool {
@@ -110,22 +109,29 @@ impl VodSplitterApp {
         let focused = self.active_field == Some(Field::Welcome);
         let column = div()
             .child(div().typ(DISPLAY).child("Smash VOD Splitter"))
+            .child(
+                div()
+                    .mt(px(6.0))
+                    .typ(ROW)
+                    .font_weight(FontWeight::NORMAL)
+                    .text_color(t.ink_2)
+                    .child("Drop a VOD and its bracket link to export titled sets."),
+            )
             .map(|d| match problem {
                 Some(text) => d.child(
                     div()
-                        .mt(px(12.0))
-                        .mb(px(24.0))
+                        .mt(px(14.0))
+                        .mb(px(20.0))
                         .typ(CONTROL)
                         .text_color(t.danger)
                         .child(text),
                 ),
-                None => d.child(div().h(px(40.0))),
+                None => d.child(div().h(px(28.0))),
             })
             .child(hairline(t))
-            .child(self.render_video_row(t, cx))
+            .child(self.render_tandem_grid(t, focused, cx))
             .child(hairline(t))
-            .child(self.render_link_row(t, focused, cx))
-            .child(hairline(t).when(focused, |d| d.bg(t.focus)))
+            .children(self.render_bracket_preview(t))
             .child(self.render_start_row(t, cx))
             .when(!self.recents.is_empty(), |d| {
                 d.child(self.render_recents(t, cx))
@@ -149,31 +155,26 @@ impl VodSplitterApp {
             .into_any_element()
     }
 
-    fn render_video_row(&self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    fn render_tandem_grid(&self, t: &Theme, focused: bool, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .w_full()
+            .flex_shrink_0()
+            .flex()
+            .items_stretch()
+            .child(self.render_video_half(t, cx))
+            .child(div().w(px(1.0)).flex_shrink_0().bg(t.hairline))
+            .child(self.render_link_half(t, focused, cx))
+            .into_any_element()
+    }
+
+    fn render_video_half(&self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let link = t.link;
-        let row = form_row(t, "Video")
-            .id("video-row")
-            .group("video-row")
-            .cursor_pointer()
-            .on_click(cx.listener(|this, _, _, cx| this.open_file_dialog(cx)));
-        let Some(path) = &self.onboarding_video else {
-            return row
-                .child(
-                    div()
-                        .typ(LEAD)
-                        .group_hover("video-row", move |s| s.text_color(link))
-                        .child("Choose or drop a file"),
-                )
-                .into_any_element();
-        };
-        let ink = t.ink;
-        row.child(
+        let has_vod = self.onboarding_video.is_some();
+        let body = if let Some(path) = &self.onboarding_video {
             div()
-                .flex_1()
-                .min_w_0()
                 .flex()
-                .items_center()
-                .gap(px(12.0))
+                .flex_col()
+                .gap(px(4.0))
                 .child(
                     div()
                         .min_w_0()
@@ -181,34 +182,187 @@ impl VodSplitterApp {
                         .whitespace_nowrap()
                         .text_ellipsis_middle()
                         .typ(ROW)
-                        .font_weight(FontWeight::BOLD)
+                        .font_weight(FontWeight::SEMIBOLD)
                         .child(file_name(path)),
                 )
                 .child(
-                    figures(format_bytes(self.onboarding_size))
-                        .typ(CONTROL)
-                        .text_color(t.ink_2),
-                ),
-        )
-        .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .typ(META)
+                        .text_color(t.ink_2)
+                        .child(figures(format_bytes(self.onboarding_size)))
+                        .child("·")
+                        .child(
+                            div()
+                                .group_hover("video-half", move |s| s.text_color(link))
+                                .child("Change"),
+                        ),
+                )
+        } else {
             div()
-                .flex_shrink_0()
-                .pl(px(16.0))
-                .typ(CONTROL)
-                .text_color(t.ink_2)
-                .group_hover("video-row", move |s| s.text_color(ink))
-                .child("Change"),
-        )
-        .into_any_element()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .typ(LEAD)
+                        .group_hover("video-half", move |s| s.text_color(link))
+                        .child("Choose or drop file"),
+                )
+                .child(
+                    div()
+                        .typ(META)
+                        .text_color(t.ink_2)
+                        .child("MP4, MKV, MOV, TS"),
+                )
+        };
+
+        div()
+            .id("video-half")
+            .group("video-half")
+            .flex_1()
+            .min_w_0()
+            .py(px(18.0))
+            .pr(px(22.0))
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .cursor_pointer()
+            .on_click(cx.listener(|this, _, _, cx| this.open_file_dialog(cx)))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .typ(RIBBON_NUM)
+                            .text_color(t.ink_2)
+                            .child("01 · Video"),
+                    )
+                    .when(has_vod, |d| d.child(icon(icons::CHECK, t.ok))),
+            )
+            .child(body)
+            .into_any_element()
     }
 
-    fn render_link_row(&self, t: &Theme, focused: bool, cx: &mut Context<Self>) -> AnyElement {
+    fn render_link_half(&self, t: &Theme, focused: bool, cx: &mut Context<Self>) -> AnyElement {
         let value = self.onboarding_url.value();
-        let hint = "Paste a bracket link (optional)";
-        form_row(t, "Start.gg")
-            .id("link-row")
+        let ready = link_ready(value.trim());
+        let fetching = self.onboarding_bracket_task.is_some();
+        let blocked = self.onboarding_url_blocks();
+        let show_bracket = !focused && self.onboarding_bracket.is_some();
+
+        let status_indicator = if fetching {
+            Some(pulsing_dot("bracket-fetch", t.ink_2).into_any_element())
+        } else if ready {
+            Some(icon(icons::CHECK, t.ok).into_any_element())
+        } else {
+            None
+        };
+
+        let body = if show_bracket {
+            let bracket = self.onboarding_bracket.as_ref().unwrap();
+            let title = bracket
+                .display_tournament()
+                .unwrap_or_else(|| "Start.gg bracket".to_string());
+            let sub = format!("{} bracket sets", bracket.sets.len());
+            let ink = t.ink;
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .typ(ROW)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .typ(META)
+                        .text_color(t.ink_2)
+                        .child(figures(sub))
+                        .child("·")
+                        .child(
+                            div()
+                                .id("clear-bracket-link")
+                                .cursor_pointer()
+                                .hover(move |s| s.text_color(ink))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.clear_onboarding_link(cx);
+                                }))
+                                .child("Clear"),
+                        ),
+                )
+        } else {
+            let (sub_text, sub_color) = if blocked {
+                (BAD_LINK.to_string(), t.warn_text)
+            } else if let Some(err) = &self.onboarding_bracket_err {
+                (format!("Could not preview: {err}"), t.warn_text)
+            } else if fetching {
+                ("Fetching bracket…".to_string(), t.ink_2)
+            } else {
+                ("Auto-splits & names sets".to_string(), t.ink_2)
+            };
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .child(self.text_field(
+                            t,
+                            Field::Welcome,
+                            ROW,
+                            "Paste bracket link…",
+                            cx,
+                        ))
+                        .when(!value.is_empty(), |d| {
+                            d.child(
+                                icon_button(t, "clear-link", icons::CLOSE)
+                                    .mr(px(-6.0))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.clear_onboarding_link(cx);
+                                    })),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .typ(META)
+                        .text_color(sub_color)
+                        .child(sub_text),
+                )
+        };
+
+        div()
+            .id("link-half")
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .py(px(18.0))
+            .pl(px(22.0))
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
             .cursor_text()
-            // The whole row focuses the field, not only its line of text.
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
@@ -219,56 +373,158 @@ impl VodSplitterApp {
                     }
                 }),
             )
-            .child(self.text_field(t, Field::Welcome, ROW, hint, cx))
-            .when(link_ready(value.trim()), |d| {
-                d.child(icon(icons::CHECK, t.ok).ml(px(12.0)))
-            })
-            .when(!value.is_empty(), |d| {
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .typ(RIBBON_NUM)
+                            .text_color(t.ink_2)
+                            .child("02 · Start.gg (recommended)"),
+                    )
+                    .children(status_indicator),
+            )
+            .child(body)
+            .when(focused, |d| {
                 d.child(
-                    icon_button(t, "clear-link", icons::CLOSE)
-                        .ml(px(4.0))
-                        .mr(px(-6.0))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.onboarding_url.clear();
-                            cx.notify();
-                        })),
+                    div()
+                        .absolute()
+                        .bottom(px(-1.0))
+                        .left_0()
+                        .right_0()
+                        .h(px(2.0))
+                        .bg(t.focus),
                 )
             })
             .into_any_element()
     }
 
-    /// Start button. Its room is kept before there is a VOD, so nothing moves when one lands.
+    /// Quiet live preview of the fetched bracket right below the tandem split.
+    fn render_bracket_preview(&self, t: &Theme) -> Option<AnyElement> {
+        let bracket = self.onboarding_bracket.as_ref()?;
+        if bracket.sets.is_empty() {
+            return None;
+        }
+        let weights = [0.26f32, 0.28, 0.22, 0.18];
+        let segs = weights.iter().enumerate().map(|(i, w)| {
+            let mut color = t.set_color(i);
+            if i == 3 {
+                color.a = 0.55;
+            }
+            div()
+                .h(px(6.0))
+                .w(gpui::relative(*w))
+                .rounded(px(2.0))
+                .bg(color)
+        });
+
+        let preview_sets: Vec<_> = bracket
+            .sets
+            .iter()
+            .take(2)
+            .enumerate()
+            .map(|(i, s)| {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .size(px(7.0))
+                            .rounded(px(2.0))
+                            .bg(t.set_color(i)),
+                    )
+                    .child(
+                        div()
+                            .typ(META)
+                            .text_color(t.ink_2)
+                            .child(format!("{} vs {}", s.p1_tag, s.p2_tag)),
+                    )
+            })
+            .collect();
+        let rest = bracket.sets.len().saturating_sub(2);
+
+        Some(
+            div()
+                .mt(px(16.0))
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(div().w_full().flex().items_center().gap(px(6.0)).children(segs))
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_x(px(14.0))
+                        .gap_y(px(4.0))
+                        .children(preview_sets)
+                        .when(rest > 0, |d| {
+                            d.child(
+                                figures(format!("+ {}", count(rest, "bracket set")))
+                                    .typ(META)
+                                    .text_color(t.ink_2),
+                            )
+                        }),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// Tandem action row: lights up full ink when both VOD and Start.gg are paired;
+    /// when only a VOD is chosen, nudges for the link while keeping a quiet video-only escape.
     fn render_start_row(&self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let has_vod = self.onboarding_video.is_some();
+        let has_link = self.onboarding_link().is_some();
         let blocked = self.onboarding_url_blocks();
-        let label = if self.onboarding_link().is_some() {
-            "Split & match"
-        } else {
-            "Split into sets"
-        };
+        let ff_ok = self.ff.is_ok();
+
         div()
-            .relative()
             .h(px(60.0))
             .pt(px(24.0))
             .flex()
-            .when(blocked, |d| {
-                d.child(
-                    div()
-                        .absolute()
-                        .top(px(4.0))
-                        .left(px(LABEL_W))
-                        .typ(META)
-                        .text_color(t.warn_text)
-                        .child(BAD_LINK),
-                )
-            })
-            .when(self.onboarding_video.is_some(), |d| {
-                let enabled = !blocked && self.ff.is_ok();
-                d.child(
-                    primary_button(t, "start-scan", label, 36.0, enabled).when(enabled, |d| {
-                        d.on_click(cx.listener(|this, _, _, cx| this.start_onboarding(cx)))
-                    }),
-                )
+            .items_center()
+            .gap(px(18.0))
+            .when(has_vod, |d| {
+                if has_link && !blocked {
+                    d.child(
+                        primary_button(t, "start-scan", "Split tournament", 36.0, ff_ok)
+                            .when(ff_ok, |b| {
+                                b.on_click(cx.listener(|this, _, _, cx| this.start_onboarding(cx)))
+                            }),
+                    )
+                } else if blocked {
+                    d.child(primary_button(t, "start-scan", "Split tournament", 36.0, false))
+                        .when(ff_ok, |row| {
+                            row.child(
+                                text_action(t, "split-video-only", "Split video only →").on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        this.start_onboarding_video_only(cx);
+                                    }),
+                                ),
+                            )
+                        })
+                } else {
+                    d.child(primary_button(
+                        t,
+                        "start-scan",
+                        "Paste Start.gg link",
+                        36.0,
+                        false,
+                    ))
+                    .when(ff_ok, |row| {
+                        row.child(
+                            text_action(t, "split-video-only", "Split video only →").on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.start_onboarding_video_only(cx);
+                                }),
+                            ),
+                        )
+                    })
+                }
             })
             .into_any_element()
     }
@@ -309,7 +565,7 @@ impl VodSplitterApp {
                 )
         });
         div()
-            .mt(px(56.0))
+            .mt(px(48.0))
             .flex()
             .flex_col()
             .child(
@@ -362,24 +618,6 @@ impl VodSplitterApp {
             );
         self.open_page(t, column, cx).into_any_element()
     }
-}
-
-/// 64 px row with a quiet label on the left.
-fn form_row(t: &Theme, label: &'static str) -> gpui::Div {
-    div()
-        .w_full()
-        .h(px(64.0))
-        .flex_shrink_0()
-        .flex()
-        .items_center()
-        .child(
-            div()
-                .w(px(LABEL_W))
-                .flex_shrink_0()
-                .typ(CONTROL)
-                .text_color(t.ink_2)
-                .child(label),
-        )
 }
 
 #[cfg(test)]

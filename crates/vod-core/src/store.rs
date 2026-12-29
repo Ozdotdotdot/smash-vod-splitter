@@ -148,11 +148,19 @@ impl Store {
         let mut items = self.list_recents();
         items.retain(|r| r.id != project.id && r.path != project.path);
         let name = project
-            .path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("video")
-            .to_string();
+            .tournament_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                project
+                    .path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("video")
+                    .to_string()
+            });
         items.insert(
             0,
             RecentItem {
