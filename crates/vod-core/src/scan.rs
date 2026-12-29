@@ -101,7 +101,11 @@ pub fn scan_video(
     let keyframes = keyframes_are_close(ff, path, media);
 
     let (boxes, readings) = if keyframes {
-        run_keyframe_pass(ff, path, media, &marks, cancel, &emit, &mut lap)?
+        if media.duration >= 1800.0 {
+            run_parallel_keyframe_pass(ff, path, media, &marks, cancel, &emit, &mut lap)?
+        } else {
+            run_keyframe_pass(ff, path, media, &marks, cancel, &emit, &mut lap)?
+        }
     } else {
         // Sparse-keyframe fallback: sample evenly, then read at 0.5 fps.
         let phase = "Finding the game screen";
@@ -448,6 +452,171 @@ fn run_keyframe_pass(
     Ok((boxes, readings))
 }
 
+/// For long VODs (>= 30 min), bootstraps layout on evenly-spaced keyframes and decodes
+/// 4 time chunks concurrently so single-stream MP4 demuxing never bottlenecks multi-core CPUs.
+fn run_parallel_keyframe_pass(
+    ff: &Ffmpeg,
+    path: &Path,
+    media: &Media,
+    marks: &PlayerMarks,
+    cancel: &AtomicBool,
+    emit: &(impl Fn(&str, f64, f64) + Sync),
+    lap: &mut impl FnMut(&str),
+) -> Result<(Vec<BoxRect>, Vec<Reading>)> {
+    emit("Finding the game screen", 0.0, 0.0);
+    // 1. Sample 16 evenly spaced keyframes in parallel (~0.5s) to lock primary layout(s).
+    let n_sample = 16usize;
+    let at: Vec<f64> = (0..n_sample)
+        .map(|i| (i as f64 + 0.5) * media.duration / n_sample as f64)
+        .collect();
+    let samples = sample_frames(ff, path, media, &at, cancel, |p| {
+        emit("Finding the game screen", p * 0.7, 0.0);
+    })?;
+    if samples.is_empty() {
+        return Err(FfmpegError::Message(
+            "No picture in this video could be decoded.".to_string(),
+        ));
+    }
+    let refs: Vec<&Gray> = samples.iter().collect();
+    let mut boxes = find_boxes(&refs);
+    drop(samples);
+    lap("Finding the game screen");
+
+    if boxes.is_empty() {
+        // Fall back to sequential pass if 16 samples missed a short match section.
+        return run_keyframe_pass(ff, path, media, marks, cancel, emit, lap);
+    }
+
+    // 2. Decode 4 independent keyframe chunks concurrently.
+    let chunks = 4usize;
+    let chunk_dur = media.duration / chunks as f64;
+    let done_dur = Mutex::new(vec![0.0f64; chunks]);
+    let unmatched = Mutex::new(Vec::<KeptFrame>::new());
+    let unmatched_step = (media.duration / 120.0).max(12.0);
+    let boxes_ref = &boxes;
+    let done_ref = &done_dur;
+    let unmatched_ref = &unmatched;
+
+    let chunk_results: Vec<Result<Vec<Reading>>> = (0..chunks)
+        .into_par_iter()
+        .map(|ci| {
+            let from = ci as f64 * chunk_dur;
+            let to = if ci + 1 == chunks {
+                0.0
+            } else {
+                (ci + 1) as f64 * chunk_dur + 0.5
+            };
+            let opts = DecodeOptions {
+                from,
+                to,
+                keyframes: true,
+                threads: 3,
+                ..Default::default()
+            };
+            let mut local_rs = Vec::new();
+            let mut last_ut = -1e9f64;
+            let mut chunk_batch: Vec<(f64, usize, usize, Vec<u8>)> = Vec::with_capacity(16);
+
+            let flush_chunk =
+                |batch: &mut Vec<(f64, usize, usize, Vec<u8>)>,
+                 local_rs: &mut Vec<Reading>,
+                 last_ut: &mut f64| {
+                    if batch.is_empty() {
+                        return;
+                    }
+                    let items: Vec<_> = batch.drain(..).collect();
+                    let out: Vec<(Reading, Option<Gray>)> = items
+                        .into_par_iter()
+                        .map(|(t, w, h, yuv)| {
+                            let g = Gray::from_yuv420p(&yuv, w, h, true);
+                            let r = read_frame(&g, boxes_ref, t);
+                            if r.sure() {
+                                marks.add(&g, boxes_ref[r.box_idx as usize], r);
+                            }
+                            let keep_g = if r.box_idx < 0 { Some(g) } else { None };
+                            (r, keep_g)
+                        })
+                        .collect();
+                    let mut max_t = from;
+                    for (r, maybe_g) in out {
+                        if r.t > max_t {
+                            max_t = r.t;
+                        }
+                        if let Some(g) = maybe_g {
+                            if r.t - *last_ut >= unmatched_step {
+                                *last_ut = r.t;
+                                let mut ug = unmatched_ref.lock().unwrap();
+                                if ug.len() < 160 {
+                                    ug.push(KeptFrame { t: r.t, g });
+                                }
+                            }
+                        }
+                        local_rs.push(r);
+                    }
+                    let mut dg = done_ref.lock().unwrap();
+                    dg[ci] = (max_t - from).clamp(0.0, chunk_dur);
+                    let total_done: f64 = dg.iter().sum();
+                    emit(
+                        "Reading the match timer",
+                        total_done / media.duration.max(1.0),
+                        total_done,
+                    );
+                };
+
+            ff.decode_yuv(path, media, &opts, cancel, |t, w, h, yuv| {
+                chunk_batch.push((t, w, h, yuv));
+                if chunk_batch.len() >= 16 {
+                    flush_chunk(&mut chunk_batch, &mut local_rs, &mut last_ut);
+                }
+                Ok(())
+            })?;
+            flush_chunk(&mut chunk_batch, &mut local_rs, &mut last_ut);
+            Ok(local_rs)
+        })
+        .collect();
+
+    let mut readings = Vec::new();
+    for res in chunk_results {
+        readings.extend(res?);
+    }
+    readings.sort_by(|a, b| a.t.total_cmp(&b.t));
+    // Deduplicate overlap frames at chunk boundaries
+    let mut deduped: Vec<Reading> = Vec::with_capacity(readings.len());
+    for r in readings {
+        if let Some(prev) = deduped.last() {
+            if (r.t - prev.t).abs() < 0.15 {
+                if r.sure() && !prev.sure() {
+                    *deduped.last_mut().unwrap() = r;
+                }
+                continue;
+            }
+        }
+        deduped.push(r);
+    }
+    let mut readings = deduped;
+    lap("Reading the match timer");
+
+    // 3. Secondary layout check on unmatched reservoir
+    let unmatched_list = unmatched.into_inner().unwrap();
+    let phase = "Looking for more layouts";
+    emit(phase, 0.0, media.duration);
+    more_layouts(
+        ff,
+        path,
+        media,
+        &mut boxes,
+        &mut readings,
+        marks,
+        true,
+        Some(&unmatched_list),
+        cancel,
+        |p| emit(phase, p, media.duration),
+    )?;
+    lap(phase);
+
+    Ok((boxes, readings))
+}
+
 fn sample_frames(
     ff: &Ffmpeg,
     path: &Path,
@@ -685,9 +854,42 @@ fn find_stops(
                     threads: 2,
                     ..Default::default()
                 };
+                // Track stop state live so we terminate the dense FFmpeg process the moment
+                // the match clock freezes or disappears (cuts Phase 4 decode work by ~60%).
+                let mut clock = last.clock;
+                let mut changed = last.t;
+                let mut stop_t = last.t;
+                let mut began = false;
+                let mut missed_after_began = 0usize;
                 let _ = ff.decode_yuv(path, media, &opts, cancel, |t, w, h, yuv| {
                     let g = Gray::from_yuv420p(&yuv, w, h, false);
-                    dense.push(read_frame(&g, &single_box, t));
+                    let r = read_frame(&g, &single_box, t);
+                    dense.push(r);
+                    if r.t >= last.t - 0.01 {
+                        if r.sure() {
+                            if r.clock > clock || r.t - stop_t > 6.0 {
+                                if began {
+                                    return Err(FfmpegError::Canceled);
+                                }
+                            } else if (clock - r.clock) as f64 <= r.t - changed + 1.4 {
+                                began = true;
+                                missed_after_began = 0;
+                                if r.clock < clock {
+                                    clock = r.clock;
+                                    changed = r.t;
+                                }
+                                stop_t = r.t;
+                                if r.t - changed > 1.5 {
+                                    return Err(FfmpegError::Canceled);
+                                }
+                            }
+                        } else if began {
+                            missed_after_began += 1;
+                            if missed_after_began >= 8 {
+                                return Err(FfmpegError::Canceled);
+                            }
+                        }
+                    }
                     Ok(())
                 });
             }
@@ -760,6 +962,7 @@ pub fn materialize_games_and_sets(
             set_id: None,
             same_as_prev: c.same,
             recommended_split: None,
+            ocr_players: None,
         })
         .collect();
 

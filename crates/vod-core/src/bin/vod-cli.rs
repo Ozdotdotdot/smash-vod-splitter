@@ -4,7 +4,9 @@ use std::time::Instant;
 
 use vod_core::export::{plan_export, run_export};
 use vod_core::ffmpeg::Ffmpeg;
+use vod_core::ocr::read_game_players;
 use vod_core::scan::scan_video;
+use vod_core::startgg::{align_games_to_bracket, apply_aligned_sets, fetch_bracket};
 use vod_core::types::{ExportJob, ExportMode, ExportState, Project};
 
 fn main() {
@@ -14,6 +16,7 @@ fn main() {
         eprintln!("  vod-cli scan <video>");
         eprintln!("  vod-cli seek-bench <video>");
         eprintln!("  vod-cli export-bench <video> <out-dir> [fast|exact]");
+        eprintln!("  vod-cli startgg <video> <startgg-url>");
         std::process::exit(2);
     }
 
@@ -116,6 +119,60 @@ fn main() {
             };
             let done = run_export(&ff, &path, &media, job, &cancel, |_| {});
             println!("{}", serde_json::to_string_pretty(&done).unwrap());
+        }
+        "startgg" => {
+            let url = args.get(3).expect("missing startgg url");
+            let t0 = Instant::now();
+            let res = scan_video(&ff, &path, &media, None, &cancel, |_| {}).expect("scan failed");
+            let scan_s = t0.elapsed().as_secs_f64();
+
+            let t_sgg = Instant::now();
+            let bracket = fetch_bracket(url).expect("start.gg fetch failed");
+            let fetch_s = t_sgg.elapsed().as_secs_f64();
+
+            let t_ocr = Instant::now();
+            let ocr = read_game_players(&ff, &path, &media, &res.games);
+            let ocr_s = t_ocr.elapsed().as_secs_f64();
+
+            let mut games = res.games;
+            for (g, o) in games.iter_mut().zip(ocr.iter()) {
+                g.ocr_players = o.summary();
+            }
+            let aligned = align_games_to_bracket(&games, &bracket, &ocr);
+            let sets = apply_aligned_sets(&mut games, &aligned, media.duration);
+
+            println!(
+                "scan={scan_s:.2}s ({:.1}x) | fetch={fetch_s:.2}s ({} sgg sets) | ocr={ocr_s:.2}s | aligned={} sets ({} games)",
+                media.duration / scan_s.max(0.01),
+                bracket.sets.len(),
+                sets.len(),
+                games.len()
+            );
+            for (i, s) in sets.iter().enumerate() {
+                let gs: Vec<_> = games
+                    .iter()
+                    .filter(|g| g.set_id.as_deref() == Some(s.id.as_str()))
+                    .collect();
+                let fl: Vec<_> = s.flags.iter().map(|f| f.message.as_str()).collect();
+                println!(
+                    "  Set {:2} ({:5.1}m-{:5.1}m, {}G): {} | flags={:?}",
+                    i + 1,
+                    s.start / 60.0,
+                    s.end / 60.0,
+                    gs.len(),
+                    s.label,
+                    fl
+                );
+                for (gi, g) in gs.iter().enumerate() {
+                    println!(
+                        "      G{} ({:5.1}m-{:5.1}m) ocr={:?}",
+                        gi + 1,
+                        g.start / 60.0,
+                        g.end / 60.0,
+                        g.ocr_players.as_deref().unwrap_or("")
+                    );
+                }
+            }
         }
         other => {
             eprintln!("unknown subcommand: {other}");

@@ -58,6 +58,8 @@ pub struct Game {
     pub same_as_prev: Option<f64>,
     #[serde(default)]
     pub recommended_split: Option<String>,
+    #[serde(default)]
+    pub ocr_players: Option<String>,
 }
 
 impl Game {
@@ -182,6 +184,8 @@ pub struct Project {
     pub output_dir: Option<PathBuf>,
     pub export_mode: ExportMode,
     pub exports: Vec<ExportJob>,
+    #[serde(default)]
+    pub startgg_url: Option<String>,
     pub updated_unix: i64,
 }
 
@@ -208,6 +212,7 @@ impl Project {
             output_dir: default_out,
             export_mode: ExportMode::Fast,
             exports: Vec::new(),
+            startgg_url: None,
             updated_unix: now_unix(),
         }
     }

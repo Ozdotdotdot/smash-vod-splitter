@@ -21,12 +21,14 @@ use std::time::Duration;
 use vod_core::export::{estimate_export_bytes, plan_export, run_export};
 use vod_core::ffmpeg::Ffmpeg;
 use vod_core::model::{Edge, EditorModel, Selection};
+use vod_core::ocr::read_game_players;
 use vod_core::player::VideoPlayer;
 use vod_core::scan::{ScanResult, scan_video};
+use vod_core::startgg::{align_games_to_bracket, apply_aligned_sets, fetch_bracket};
 use vod_core::store::{Store, video_id};
 use vod_core::types::{
-    BgraFrame, ExportJob, ExportMode, ExportState, Project, RecentItem, ScanProgress, format_hms,
-    format_timecode,
+    BgraFrame, ExportJob, ExportMode, ExportState, Game, Project, RecentItem, ScanProgress,
+    VodSet, format_hms, format_timecode,
 };
 
 use crate::image_util::{TexturePool, bgra_to_render_image};
@@ -54,6 +56,11 @@ struct EdgeBatchResult {
 struct ThumbResult {
     key: String,
     frame: BgraFrame,
+}
+
+enum StartGgTask {
+    Running,
+    Done(Result<(String, String, Vec<Game>, Vec<VodSet>), String>),
 }
 
 struct VodSplitterApp {
@@ -99,8 +106,11 @@ struct VodSplitterApp {
     export_job: Option<ExportJob>,
     export_error: Option<String>,
 
-    // Inline prompt overlay (rename / paste set names)
+    // Inline prompt overlay (rename / paste set names / start.gg URL)
     prompt: Option<Entity<InlinePrompt>>,
+
+    // Background Start.gg sync + OCR task
+    startgg_task: Option<Arc<Mutex<StartGgTask>>>,
 
     // Toast / status message
     status_msg: Option<String>,
@@ -152,6 +162,7 @@ impl VodSplitterApp {
             export_job: None,
             export_error: None,
             prompt: None,
+            startgg_task: None,
             status_msg: None,
         };
 
@@ -284,6 +295,42 @@ impl VodSplitterApp {
                 m.project.exports.insert(0, finished_job);
                 let _ = self.store.save_project(&m.project);
             }
+        }
+
+        // 6. Sync background Start.gg + OCR alignment
+        let mut sgg_done = None;
+        if let Some(task) = &self.startgg_task {
+            if let Ok(guard) = task.try_lock() {
+                if let StartGgTask::Done(res) = &*guard {
+                    sgg_done = Some(res.clone());
+                }
+            }
+        }
+        if let Some(res) = sgg_done {
+            self.startgg_task = None;
+            match res {
+                Ok((url, tourney, games, sets)) => {
+                    let set_n = sets.len();
+                    let first_sel = if let Some(m) = &mut self.model {
+                        m.apply_startgg_alignment(games, sets, url);
+                        m.project
+                            .games
+                            .first()
+                            .map(|g| Selection::Game(g.id.clone()))
+                    } else {
+                        None
+                    };
+                    if self.model.is_some() {
+                        self.save_now();
+                        self.select_item(first_sel, false, cx);
+                    }
+                    self.status_msg = Some(format!("Matched {set_n} sets · {tourney}"));
+                }
+                Err(msg) => {
+                    self.status_msg = Some(format!("Start.gg: {msg}"));
+                }
+            }
+            dirty = true;
         }
 
         if dirty {
@@ -519,6 +566,55 @@ impl VodSplitterApp {
         }
     }
 
+    fn active_selection_banner(&self) -> String {
+        let Some(m) = &self.model else {
+            return String::new();
+        };
+        match self.selected.as_ref() {
+            Some(Selection::Game(gid)) => {
+                let Some(g) = m.project.games.iter().find(|g| &g.id == gid) else {
+                    return String::new();
+                };
+                if let Some(sid) = &g.set_id {
+                    let s_idx = m.project.sets.iter().position(|s| &s.id == sid).unwrap_or(0);
+                    let set_title = m.project.sets.get(s_idx).map(|s| {
+                        if s.label.is_empty() {
+                            format!("Set {}", s_idx + 1)
+                        } else {
+                            s.label.clone()
+                        }
+                    }).unwrap_or_default();
+                    let g_num = m
+                        .project
+                        .games
+                        .iter()
+                        .filter(|x| x.set_id.as_deref() == Some(sid.as_str()))
+                        .position(|x| &x.id == gid)
+                        .map(|i| i + 1)
+                        .unwrap_or(1);
+                    format!("{set_title} · Game {g_num}")
+                } else {
+                    "Game".to_string()
+                }
+            }
+            Some(Selection::Set(sid)) => {
+                let s_idx = m.project.sets.iter().position(|s| &s.id == sid).unwrap_or(0);
+                m.project
+                    .sets
+                    .get(s_idx)
+                    .map(|s| {
+                        if s.label.is_empty() {
+                            format!("Set {}", s_idx + 1)
+                        } else {
+                            s.label.clone()
+                        }
+                    })
+                    .unwrap_or_default()
+            }
+            None => String::new(),
+        }
+    }
+
     fn select_item(&mut self, sel: Option<Selection>, seek_to_start: bool, cx: &mut Context<Self>) {
         self.selected = sel;
         if seek_to_start {
@@ -751,6 +847,79 @@ impl VodSplitterApp {
             )
         });
         self.prompt = Some(prompt);
+        cx.notify();
+    }
+
+    fn open_startgg_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let initial = self
+            .model
+            .as_ref()
+            .and_then(|m| m.project.startgg_url.clone())
+            .unwrap_or_default();
+        let weak = cx.entity().downgrade();
+        let weak2 = weak.clone();
+        let prompt = cx.new(|cx| {
+            InlinePrompt::new(
+                "Sync Start.gg Bracket",
+                "Paste Start.gg bracket or event URL (Cmd/Ctrl+V)",
+                initial,
+                false,
+                window,
+                cx,
+                move |val, w, cx| {
+                    let _ = weak.update(cx, |app, cx| {
+                        app.prompt = None;
+                        app.focus_handle.focus(w, cx);
+                        let url = val.trim().to_string();
+                        if !url.is_empty() {
+                            app.run_startgg_sync(url, cx);
+                        }
+                        cx.notify();
+                    });
+                },
+                move |w, cx| {
+                    let _ = weak2.update(cx, |app, cx| {
+                        app.prompt = None;
+                        app.focus_handle.focus(w, cx);
+                        cx.notify();
+                    });
+                },
+            )
+        });
+        self.prompt = Some(prompt);
+        cx.notify();
+    }
+
+    fn run_startgg_sync(&mut self, url: String, cx: &mut Context<Self>) {
+        let Some(m) = &self.model else { return };
+        let Ok(ff) = self.ff.clone() else { return };
+        let games_in = m.project.games.clone();
+        let path = m.project.path.clone();
+        let media = m.project.media.clone();
+
+        let task = Arc::new(Mutex::new(StartGgTask::Running));
+        self.startgg_task = Some(Arc::clone(&task));
+        self.status_msg = Some("Fetching Start.gg bracket & reading player tags…".into());
+
+        std::thread::spawn(move || {
+            let outcome = (|| -> Result<(String, String, Vec<Game>, Vec<VodSet>), String> {
+                let bracket = fetch_bracket(&url)?;
+                let ocr = read_game_players(&ff, &path, &media, &games_in);
+                let mut games = games_in;
+                for (g, o) in games.iter_mut().zip(ocr.iter()) {
+                    g.ocr_players = o.summary();
+                }
+                let aligned = align_games_to_bracket(&games, &bracket, &ocr);
+                if aligned.is_empty() {
+                    return Err("Could not match VOD games to bracket sets.".into());
+                }
+                let sets = apply_aligned_sets(&mut games, &aligned, media.duration);
+                Ok((url, bracket.tournament_name, games, sets))
+            })();
+            if let Ok(mut guard) = task.lock() {
+                *guard = StartGgTask::Done(outcome);
+            }
+        });
         cx.notify();
     }
 
@@ -1255,8 +1424,22 @@ impl VodSplitterApp {
                 let _ = weak_seek.update(cx, |app, cx| {
                     if let Some(p) = &app.player {
                         p.seek(t);
-                        cx.notify();
                     }
+                    // Also select the game containing `t` so the user immediately sees which set/game they clicked.
+                    let hit = app.model.as_ref().and_then(|m| {
+                        m.project
+                            .games
+                            .iter()
+                            .find(|g| t >= g.start && t <= g.end)
+                            .map(|g| Selection::Game(g.id.clone()))
+                    });
+                    if let Some(sel) = hit {
+                        if app.selected.as_ref() != Some(&sel) {
+                            app.select_item(Some(sel), false, cx);
+                            return;
+                        }
+                    }
+                    cx.notify();
                 });
             },
         );
@@ -1325,6 +1508,21 @@ impl VodSplitterApp {
                                     }
                                 },
                             )))
+                            .child(
+                                tool_btn(
+                                    "startgg-btn",
+                                    if self.startgg_task.is_some() {
+                                        "Syncing…"
+                                    } else {
+                                        "Start.gg…"
+                                    },
+                                )
+                                .on_click(cx.listener(|this, _, w, cx| {
+                                    if this.startgg_task.is_none() {
+                                        this.open_startgg_prompt(w, cx);
+                                    }
+                                })),
+                            )
                             .child(
                                 tool_btn("undo-btn", "Undo")
                                     .when(!can_undo, |s| s.opacity(0.4))
@@ -1455,6 +1653,20 @@ impl VodSplitterApp {
                                                 .child("Loading frame…"),
                                         )
                                     })
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .top_2()
+                                            .left_2()
+                                            .px_2()
+                                            .py(px(3.0))
+                                            .rounded_md()
+                                            .bg(theme::hsla_from_rgb(0x000000, 0.72))
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(theme::TEXT_PRIMARY))
+                                            .child(self.active_selection_banner()),
+                                    )
                                     .child(
                                         div()
                                             .absolute()
@@ -1703,8 +1915,22 @@ impl VodSplitterApp {
                 let _ = weak_seek.update(cx, |app, cx| {
                     if let Some(p) = &app.player {
                         p.seek(t);
-                        cx.notify();
                     }
+                    // Also select the game containing `t` so the user immediately sees which set/game they clicked.
+                    let hit = app.model.as_ref().and_then(|m| {
+                        m.project
+                            .games
+                            .iter()
+                            .find(|g| t >= g.start && t <= g.end)
+                            .map(|g| Selection::Game(g.id.clone()))
+                    });
+                    if let Some(sel) = hit {
+                        if app.selected.as_ref() != Some(&sel) {
+                            app.select_item(Some(sel), false, cx);
+                            return;
+                        }
+                    }
+                    cx.notify();
                 });
             },
         );
@@ -1919,6 +2145,7 @@ impl VodSplitterApp {
             let set_card = div()
                 .id(SharedString::from(format!("set-card-{sid}")))
                 .w_full()
+                .flex_shrink_0()
                 .rounded_lg()
                 .bg(rgb(if set_sel {
                     theme::BG_ELEVATED
@@ -2064,6 +2291,7 @@ impl VodSplitterApp {
             }
             let loose_card = div()
                 .w_full()
+                .flex_shrink_0()
                 .rounded_lg()
                 .bg(rgb(theme::BG_SURFACE))
                 .border_1()
@@ -2154,11 +2382,15 @@ impl VodSplitterApp {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .p_3()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .children(rows),
+                    .child(
+                        div()
+                            .w_full()
+                            .p_3()
+                            .flex()
+                            .flex_col()
+                            .gap_3()
+                            .children(rows),
+                    ),
             )
     }
 
@@ -2191,6 +2423,7 @@ impl VodSplitterApp {
         div()
             .id(SharedString::from(format!("game-row-{gid}")))
             .w_full()
+            .flex_shrink_0()
             .px_3()
             .py_2()
             .border_t_1()
@@ -2263,7 +2496,15 @@ impl VodSplitterApp {
                                         format_hms(g.end),
                                         format_hms(g.end - g.start)
                                     )),
-                            ),
+                            )
+                            .when_some(g.ocr_players.clone(), |d, ocr_txt| {
+                                d.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(theme::TEXT_SECONDARY))
+                                        .child(ocr_txt),
+                                )
+                            }),
                     ),
             )
             .when_some(rec_split, |this, reason| {

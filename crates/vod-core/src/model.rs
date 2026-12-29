@@ -214,6 +214,7 @@ impl EditorModel {
             set_id: orig.set_id,
             same_as_prev: Some(0.5),
             recommended_split: None,
+            ocr_players: orig.ocr_players,
         };
         self.project.games.insert(idx + 1, second);
         self.normalize();
@@ -337,6 +338,7 @@ impl EditorModel {
             set_id,
             same_as_prev: None,
             recommended_split: None,
+            ocr_players: None,
         });
         self.normalize();
         id
@@ -412,6 +414,19 @@ impl EditorModel {
         self.project.sets[idx].label = label;
         self.project.updated_unix = now_unix();
         true
+    }
+
+    pub fn apply_startgg_alignment(
+        &mut self,
+        games: Vec<Game>,
+        sets: Vec<VodSet>,
+        url: String,
+    ) {
+        self.push_undo();
+        self.project.games = games;
+        self.project.sets = sets;
+        self.project.startgg_url = Some(url);
+        self.normalize();
     }
 
     /// Pastes a newline-separated list of set titles starting at `start_set_id`.
@@ -533,6 +548,7 @@ mod tests {
                 set_id: Some("s1".into()),
                 same_as_prev: Some(0.9),
                 recommended_split: None,
+                ocr_players: None,
             });
         }
         EditorModel::new(p)
