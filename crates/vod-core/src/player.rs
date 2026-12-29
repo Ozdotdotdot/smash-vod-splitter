@@ -13,6 +13,9 @@ use crate::matroska::MatroskaReader;
 use crate::types::{BgraFrame, Media};
 
 const PREVIEW_MAX_W: u32 = 960;
+/// Wait before decoding after a seek during playback, so a held arrow key starts one decoder and
+/// not one per repeat.
+const SEEK_SETTLE: Duration = Duration::from_millis(90);
 
 #[derive(Clone)]
 pub struct PlayerSnapshot {
@@ -38,6 +41,8 @@ struct SharedState {
 
 struct SeekRequest {
     seq: u64,
+    /// Playback generation when the seek was made. Any later play or pause makes it stale.
+    play_gen: u64,
     t: f64,
 }
 
@@ -86,6 +91,7 @@ impl VideoPlayer {
             let shared_c = Arc::clone(&shared);
             let slot_c = Arc::clone(&seek_slot);
             let gen_c = Arc::clone(&seek_gen);
+            let play_gen_c = Arc::clone(&play_gen);
             let shut_c = Arc::clone(&shutdown);
             thread::spawn(move || {
                 loop {
@@ -105,12 +111,11 @@ impl VideoPlayer {
                         continue;
                     }
                     if let Ok(frame) = ff_c.extract_bgra_frame(&path_c, &media_c, req.t, preview_w) {
-                        if req.seq == gen_c.load(Ordering::Relaxed) {
-                            let mut st = shared_c.lock().unwrap();
-                            if !st.playing {
-                                st.frame = Some(Arc::new(frame));
-                                st.frame_gen += 1;
-                            }
+                        // Shown even when a newer seek is waiting, so a drag shows frames as it goes.
+                        let mut st = shared_c.lock().unwrap();
+                        if !st.playing && req.play_gen == play_gen_c.load(Ordering::SeqCst) {
+                            st.frame = Some(Arc::new(frame));
+                            st.frame_gen += 1;
                         }
                     }
                 }
@@ -182,7 +187,7 @@ impl VideoPlayer {
             (st.playing, st.position, st.stop_at)
         };
         if was_playing {
-            self.start_playback(pos, r, stop_at);
+            self.start_playback(pos, r, stop_at, Duration::ZERO);
         }
     }
 
@@ -201,8 +206,22 @@ impl VideoPlayer {
         }
         let seq = self.seek_gen.fetch_add(1, Ordering::SeqCst) + 1;
         let (lock, cv) = &*self.seek_slot;
-        *lock.lock().unwrap() = Some(SeekRequest { seq, t: clamped });
+        *lock.lock().unwrap() = Some(SeekRequest {
+            seq,
+            play_gen: self.play_gen.load(Ordering::SeqCst),
+            t: clamped,
+        });
         cv.notify_one();
+    }
+
+    /// Seeks and carries on playing from there. Same as `seek` while paused.
+    pub fn seek_keep_playing(&self, t: f64) {
+        if self.is_playing() {
+            let last = (self.media.duration - 0.1).max(0.0);
+            self.start_playback(t.clamp(0.0, last), self.rate(), None, SEEK_SETTLE);
+        } else {
+            self.seek(t);
+        }
     }
 
     pub fn pause(&self) {
@@ -224,7 +243,7 @@ impl VideoPlayer {
             };
             (p, st.rate)
         };
-        self.start_playback(pos, rate, None);
+        self.start_playback(pos, rate, None, Duration::ZERO);
     }
 
     pub fn toggle_play(&self) {
@@ -240,10 +259,10 @@ impl VideoPlayer {
         let rate = self.rate();
         let start = from.clamp(0.0, self.media.duration.max(0.0));
         let stop = to.clamp(start + 0.1, self.media.duration.max(start + 0.1));
-        self.start_playback(start, rate, Some(stop));
+        self.start_playback(start, rate, Some(stop), Duration::ZERO);
     }
 
-    fn start_playback(&self, start_t: f64, rate: f64, stop_at: Option<f64>) {
+    fn start_playback(&self, start_t: f64, rate: f64, stop_at: Option<f64>, settle: Duration) {
         let seq = self.play_gen.fetch_add(1, Ordering::SeqCst) + 1;
         // Invalidate any pending paused seek
         self.seek_gen.fetch_add(1, Ordering::SeqCst);
@@ -265,6 +284,12 @@ impl VideoPlayer {
         let muted = Arc::clone(&self.muted_flag);
 
         thread::spawn(move || {
+            if !settle.is_zero() {
+                thread::sleep(settle);
+                if play_gen.load(Ordering::SeqCst) != seq {
+                    return;
+                }
+            }
             run_playback_loop(
                 ff, path, media, w, h, start_t, rate, stop_at, seq, play_gen, muted, shared,
             );

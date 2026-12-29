@@ -1,4 +1,4 @@
-use gpui::{RenderImage, Window};
+use gpui::RenderImage;
 use image::{Frame, RgbaImage};
 use smallvec::smallvec;
 use std::collections::HashMap;
@@ -13,7 +13,7 @@ pub fn bgra_to_render_image(frame: &BgraFrame) -> Option<Arc<RenderImage>> {
 }
 
 /// Manages GPU-backed `RenderImage` textures and guarantees every replaced or evicted
-/// image is released via `window.drop_image(...)` so VRAM never grows during playback.
+/// image is released via `cx.drop_image(...)` so VRAM never grows during playback.
 #[derive(Default)]
 pub struct TexturePool {
     current_video: Option<Arc<RenderImage>>,
@@ -37,6 +37,10 @@ impl TexturePool {
         if let Some(old) = self.thumbs.insert(key, img) {
             self.garbage.push(old);
         }
+    }
+
+    pub fn has_thumb(&self, key: &str) -> bool {
+        self.thumbs.contains_key(key)
     }
 
     pub fn get_thumb(&self, key: &str) -> Option<Arc<RenderImage>> {
@@ -66,10 +70,8 @@ impl TexturePool {
         }
     }
 
-    /// Must be called inside `render(window, cx)` to free stale GPU atlas tiles.
-    pub fn flush_garbage(&mut self, window: &mut Window) {
-        for img in self.garbage.drain(..) {
-            let _ = window.drop_image(img);
-        }
+    /// Images no longer shown, to be released with `cx.drop_image`.
+    pub fn take_garbage(&mut self) -> Vec<Arc<RenderImage>> {
+        std::mem::take(&mut self.garbage)
     }
 }

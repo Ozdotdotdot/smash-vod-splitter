@@ -2,9 +2,9 @@
 
 Native Rust + GPUI desktop app for splitting long local Smash Ultimate tournament VODs into individual games and sets for YouTube.
 
-- 100% offline, non-destructive (original VOD is never modified)
-- Native GPU window via GPUI (Metal on macOS, DirectX on Windows, Vulkan on Linux)
-- Keyframe-first HUD & match-timer scanner with automatic set grouping and split recommendations
+- 100% local & non-destructive (original VOD is never modified; optional Start.gg URL lookup only when provided)
+- Native GPU window via GPUI (Metal on macOS, DirectX on Windows, Vulkan on Linux) with Light & Dark themes
+- Keyframe-first HUD & match-timer scanner with automatic set grouping, Start.gg bracket matching (plus Apple Vision OCR on macOS), and split recommendations
 - Built-in FFmpeg BGRA + `cpal` video/audio playback for MP4, MKV, MOV, TS, WebM
 - Fast (stream copy) and Exact (VideoToolbox / NVENC / QSV / AMF / x264) export
 
@@ -38,5 +38,6 @@ cargo run --release -p vod-core --bin vod-cli -- scan path/to/vod.mp4
 - `Enter`: Approve & jump to next flagged item
 - `N`: Next flagged item
 - `M`: Mute
+- `T`: Toggle Light / Dark theme
 - `Cmd/Ctrl+Z` / `Cmd/Ctrl+Shift+Z`: Undo / Redo
 - `Cmd/Ctrl+O`: Open video

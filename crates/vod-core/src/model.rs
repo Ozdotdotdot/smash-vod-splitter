@@ -1,6 +1,8 @@
 use crate::types::{Game, Project, VodSet, now_unix};
 
 pub const MIN_GAME_DURATION: f64 = 1.0;
+/// Two cut times closer than this are the same cut.
+pub const SAME_TIME: f64 = 1e-6;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Edge {
@@ -18,6 +20,13 @@ pub enum Selection {
 struct Snapshot {
     games: Vec<Game>,
     sets: Vec<VodSet>,
+    startgg_url: Option<String>,
+}
+
+/// Number at the end of an id like `g12`. Ids without one count as zero.
+fn id_number(id: &str) -> usize {
+    let digits = id.trim_end_matches(|c: char| c.is_ascii_digit()).len();
+    id[digits..].parse().unwrap_or(0)
 }
 
 /// Validated editing engine with full undo/redo history for games and sets.
@@ -25,18 +34,19 @@ pub struct EditorModel {
     pub project: Project,
     undo: Vec<Snapshot>,
     redo: Vec<Snapshot>,
+    /// Number the next created game or set gets. Always above every id in the project.
     next_id: usize,
 }
 
 impl EditorModel {
     pub fn new(project: Project) -> Self {
-        let next_id = project.games.len() + project.sets.len() + 100;
         let mut m = Self {
             project,
             undo: Vec::new(),
             redo: Vec::new(),
-            next_id,
+            next_id: 1,
         };
+        m.reserve_ids();
         m.normalize();
         m
     }
@@ -50,14 +60,35 @@ impl EditorModel {
     }
 
     fn alloc_id(&mut self, prefix: &str) -> String {
+        let id = format!("{prefix}{}", self.next_id);
         self.next_id += 1;
-        format!("{prefix}{}", self.next_id)
+        id
+    }
+
+    fn reserve_ids(&mut self) {
+        let games = self.project.games.iter().map(|g| g.id.as_str());
+        let sets = self.project.sets.iter().map(|s| s.id.as_str());
+        let highest = games.chain(sets).map(id_number).max().unwrap_or(0);
+        self.next_id = self.next_id.max(highest.saturating_add(1));
+    }
+
+    /// Swaps `snap` into the project and returns what it replaced.
+    fn swap_snapshot(&mut self, snap: Snapshot) -> Snapshot {
+        let p = &mut self.project;
+        let was = Snapshot {
+            games: std::mem::replace(&mut p.games, snap.games),
+            sets: std::mem::replace(&mut p.sets, snap.sets),
+            startgg_url: std::mem::replace(&mut p.startgg_url, snap.startgg_url),
+        };
+        p.updated_unix = now_unix();
+        was
     }
 
     fn push_undo(&mut self) {
         self.undo.push(Snapshot {
             games: self.project.games.clone(),
             sets: self.project.sets.clone(),
+            startgg_url: self.project.startgg_url.clone(),
         });
         if self.undo.len() > 200 {
             self.undo.remove(0);
@@ -66,29 +97,21 @@ impl EditorModel {
     }
 
     pub fn undo(&mut self) -> bool {
-        if let Some(snap) = self.undo.pop() {
-            self.redo.push(Snapshot {
-                games: std::mem::replace(&mut self.project.games, snap.games),
-                sets: std::mem::replace(&mut self.project.sets, snap.sets),
-            });
-            self.project.updated_unix = now_unix();
-            true
-        } else {
-            false
-        }
+        let Some(snap) = self.undo.pop() else {
+            return false;
+        };
+        let was = self.swap_snapshot(snap);
+        self.redo.push(was);
+        true
     }
 
     pub fn redo(&mut self) -> bool {
-        if let Some(snap) = self.redo.pop() {
-            self.undo.push(Snapshot {
-                games: std::mem::replace(&mut self.project.games, snap.games),
-                sets: std::mem::replace(&mut self.project.sets, snap.sets),
-            });
-            self.project.updated_unix = now_unix();
-            true
-        } else {
-            false
-        }
+        let Some(snap) = self.redo.pop() else {
+            return false;
+        };
+        let was = self.swap_snapshot(snap);
+        self.undo.push(was);
+        true
     }
 
     /// Enforces all invariants: games sorted by start, clamped to `[0, duration]`,
@@ -134,20 +157,67 @@ impl EditorModel {
         self.project.updated_unix = now_unix();
     }
 
+    /// Where `sel`'s `edge` lands when moved to `t`: inside the VOD, at least one second away from
+    /// a game's other edge, and never inside a set's games.
+    pub fn clamp_trim(&self, sel: &Selection, edge: Edge, t: f64) -> Option<f64> {
+        let dur = self.project.media.duration;
+        let (lo, hi) = match sel {
+            Selection::Game(id) => {
+                let g = self.project.games.iter().find(|g| &g.id == id)?;
+                match edge {
+                    Edge::Start => (0.0, (g.end - MIN_GAME_DURATION).max(0.0)),
+                    Edge::End => ((g.start + MIN_GAME_DURATION).min(dur), dur),
+                }
+            }
+            Selection::Set(id) => {
+                self.project.sets.iter().find(|s| &s.id == id)?;
+                let members = || {
+                    self.project
+                        .games
+                        .iter()
+                        .filter(|g| g.set_id.as_deref() == Some(id.as_str()))
+                };
+                match edge {
+                    Edge::Start => {
+                        let first = members().map(|g| g.start).reduce(f64::min);
+                        (0.0, first.unwrap_or(0.0))
+                    }
+                    Edge::End => {
+                        let last = members().map(|g| g.end).reduce(f64::max);
+                        (last.unwrap_or(dur).min(dur), dur)
+                    }
+                }
+            }
+        };
+        Some(t.max(lo).min(hi))
+    }
+
+    /// `false`, without an undo step, when the cut would stay where it is.
     pub fn trim_game(&mut self, game_id: &str, edge: Edge, new_t: f64) -> bool {
         let Some(idx) = self.project.games.iter().position(|g| g.id == game_id) else {
             return false;
         };
-        let dur = self.project.media.duration;
+        let sel = Selection::Game(game_id.to_string());
+        let Some(at) = self.clamp_trim(&sel, edge, new_t) else {
+            return false;
+        };
+        let g = &self.project.games[idx];
+        let old = match edge {
+            Edge::Start => g.start,
+            Edge::End => g.end,
+        };
+        if (at - old).abs() < SAME_TIME {
+            return false;
+        }
         self.push_undo();
         let g = &mut self.project.games[idx];
         match edge {
             Edge::Start => {
-                g.start = new_t.clamp(0.0, (g.end - MIN_GAME_DURATION).max(0.0));
+                g.start = at;
                 g.start_confidence = 1.0;
             }
             Edge::End => {
-                g.end = new_t.clamp((g.start + MIN_GAME_DURATION).min(dur), dur);
+                g.end = at;
                 g.end_confidence = 1.0;
             }
         }
@@ -156,33 +226,28 @@ impl EditorModel {
         true
     }
 
+    /// `false`, without an undo step, when the cut would stay where it is.
     pub fn trim_set(&mut self, set_id: &str, edge: Edge, new_t: f64) -> bool {
         let Some(idx) = self.project.sets.iter().position(|s| s.id == set_id) else {
             return false;
         };
-        let dur = self.project.media.duration;
-        let members_min = self
-            .project
-            .games
-            .iter()
-            .filter(|g| g.set_id.as_deref() == Some(set_id))
-            .map(|g| g.start)
-            .reduce(f64::min)
-            .unwrap_or(0.0);
-        let members_max = self
-            .project
-            .games
-            .iter()
-            .filter(|g| g.set_id.as_deref() == Some(set_id))
-            .map(|g| g.end)
-            .reduce(f64::max)
-            .unwrap_or(dur);
-
+        let sel = Selection::Set(set_id.to_string());
+        let Some(at) = self.clamp_trim(&sel, edge, new_t) else {
+            return false;
+        };
+        let s = &self.project.sets[idx];
+        let old = match edge {
+            Edge::Start => s.start,
+            Edge::End => s.end,
+        };
+        if (at - old).abs() < SAME_TIME {
+            return false;
+        }
         self.push_undo();
         let s = &mut self.project.sets[idx];
         match edge {
-            Edge::Start => s.start = new_t.clamp(0.0, members_min),
-            Edge::End => s.end = new_t.clamp(members_max, dur),
+            Edge::Start => s.start = at,
+            Edge::End => s.end = at,
         }
         self.normalize();
         true
@@ -221,13 +286,23 @@ impl EditorModel {
         Some(new_id)
     }
 
+    /// Whether the next game in time belongs to the same set, so the two can become one.
+    pub fn can_merge_with_next(&self, game_id: &str) -> bool {
+        let games = &self.project.games;
+        games
+            .iter()
+            .position(|g| g.id == game_id)
+            .and_then(|i| Some((&games[i], games.get(i + 1)?)))
+            .is_some_and(|(g, next)| g.set_id == next.set_id)
+    }
+
     pub fn merge_with_next(&mut self, game_id: &str) -> bool {
+        if !self.can_merge_with_next(game_id) {
+            return false;
+        }
         let Some(idx) = self.project.games.iter().position(|g| g.id == game_id) else {
             return false;
         };
-        if idx + 1 >= self.project.games.len() {
-            return false;
-        }
         self.push_undo();
         let next = self.project.games.remove(idx + 1);
         let cur = &mut self.project.games[idx];
@@ -374,6 +449,9 @@ impl EditorModel {
         let Some(idx) = self.project.games.iter().position(|g| g.id == game_id) else {
             return false;
         };
+        if self.project.games[idx].checked == checked {
+            return false;
+        }
         self.push_undo();
         self.project.games[idx].checked = checked;
         self.project.updated_unix = now_unix();
@@ -384,6 +462,9 @@ impl EditorModel {
         let Some(idx) = self.project.sets.iter().position(|s| s.id == set_id) else {
             return false;
         };
+        if self.project.sets[idx].checked == checked {
+            return false;
+        }
         self.push_undo();
         self.project.sets[idx].checked = checked;
         self.project.updated_unix = now_unix();
@@ -426,6 +507,7 @@ impl EditorModel {
         self.project.games = games;
         self.project.sets = sets;
         self.project.startgg_url = Some(url);
+        self.reserve_ids();
         self.normalize();
     }
 
@@ -452,6 +534,37 @@ impl EditorModel {
         }
         self.project.updated_unix = now_unix();
         count
+    }
+
+    pub fn contains(&self, sel: &Selection) -> bool {
+        match sel {
+            Selection::Game(id) => self.project.games.iter().any(|g| &g.id == id),
+            Selection::Set(id) => self.project.sets.iter().any(|s| &s.id == id),
+        }
+    }
+
+    /// `sel` while it exists, otherwise the item of the same kind starting closest to `at`.
+    pub fn resolve_selection(&self, sel: Option<&Selection>, at: f64) -> Option<Selection> {
+        let sel = sel?;
+        if self.contains(sel) {
+            return Some(sel.clone());
+        }
+        let near = |a: f64, b: f64| (a - at).abs().total_cmp(&(b - at).abs());
+        let game = || {
+            let games = self.project.games.iter();
+            games
+                .min_by(|a, b| near(a.start, b.start))
+                .map(|g| Selection::Game(g.id.clone()))
+        };
+        let set = || {
+            let sets = self.project.sets.iter();
+            sets.min_by(|a, b| near(a.start, b.start))
+                .map(|s| Selection::Set(s.id.clone()))
+        };
+        match sel {
+            Selection::Game(_) => game(),
+            Selection::Set(_) => set().or_else(game),
+        }
     }
 
     /// Finds the next item needing review after `current`, wrapping around.
@@ -601,6 +714,115 @@ mod tests {
         assert_eq!(m.project.games.len(), 4);
         assert_eq!(m.project.sets.len(), 1);
         let _ = new_set;
+    }
+
+    #[test]
+    fn trims_clamp_and_skip_undo_when_nothing_moves() {
+        let mut m = sample_model();
+        // g1 runs 15..115 and starts its set at 10.
+        assert!(!m.trim_game("g1", Edge::Start, 15.0));
+        assert!(!m.can_undo());
+
+        assert!(m.trim_game("g1", Edge::Start, 500.0));
+        assert_eq!(m.project.games[0].start, 114.0);
+        assert!(!m.trim_game("g1", Edge::Start, 900.0), "already at the limit");
+        assert!(m.undo());
+        assert_eq!(m.project.games[0].start, 15.0);
+        assert!(!m.can_undo(), "one step for one move");
+
+        assert!(m.trim_game("g4", Edge::End, 5000.0));
+        assert_eq!(m.project.games[3].end, 1200.0);
+        assert!(!m.trim_game("g4", Edge::End, 5001.0));
+        assert!(!m.trim_game("missing", Edge::End, 50.0));
+        assert_invariants(&m);
+    }
+
+    #[test]
+    fn set_trims_stop_at_their_games() {
+        let mut m = sample_model();
+        let s1 = Selection::Set("s1".into());
+        assert_eq!(m.clamp_trim(&s1, Edge::Start, 60.0), Some(15.0));
+        assert_eq!(m.clamp_trim(&s1, Edge::End, 60.0), Some(475.0));
+        assert_eq!(m.clamp_trim(&s1, Edge::End, 9e9), Some(1200.0));
+        assert_eq!(m.clamp_trim(&Selection::Set("x".into()), Edge::End, 1.0), None);
+
+        assert!(m.trim_set("s1", Edge::Start, 60.0));
+        assert_eq!(m.project.sets[0].start, 15.0);
+        assert!(!m.trim_set("s1", Edge::Start, 60.0));
+        assert!(!m.trim_set("s1", Edge::End, 500.0));
+        assert!(m.undo());
+        assert!(!m.can_undo());
+        assert_eq!(m.project.sets[0].start, 10.0);
+    }
+
+    #[test]
+    fn ids_stay_unique_after_a_reload() {
+        let mut m = sample_model();
+        m.split_game("g1", 60.0).unwrap();
+        m.split_game("g2", 180.0).unwrap();
+        assert!(m.merge_with_next("g1"));
+        let json = serde_json::to_string(&m.project).unwrap();
+
+        let mut m = EditorModel::new(serde_json::from_str(&json).unwrap());
+        for id in ["g1", "g2", "g3", "g4"] {
+            let g = m.project.games.iter().find(|g| g.id == id).unwrap();
+            let mid = (g.start + g.end) / 2.0;
+            m.split_game(id, mid).unwrap();
+        }
+        m.break_set_at("g3").unwrap();
+        let ids = m.project.games.iter().map(|g| &g.id);
+        let ids: std::collections::HashSet<_> =
+            ids.chain(m.project.sets.iter().map(|s| &s.id)).collect();
+        assert_eq!(ids.len(), m.project.games.len() + m.project.sets.len());
+        assert_eq!((id_number("g204"), id_number("game"), id_number("")), (204, 0, 0));
+    }
+
+    #[test]
+    fn merge_stays_inside_the_set() {
+        let mut m = sample_model();
+        m.break_set_at("g3").unwrap();
+        assert!(m.can_merge_with_next("g1"));
+        assert!(!m.can_merge_with_next("g2"));
+        assert!(!m.merge_with_next("g2"));
+        assert!(!m.can_merge_with_next("g4"), "last game");
+        assert_eq!(m.project.games.len(), 4);
+        assert!(m.merge_with_next("g3"));
+        assert_invariants(&m);
+    }
+
+    #[test]
+    fn undo_reverts_the_matched_bracket() {
+        let mut m = sample_model();
+        let (games, sets) = (m.project.games.clone(), m.project.sets.clone());
+        m.apply_startgg_alignment(games, sets, "https://www.start.gg/a".into());
+        assert!(m.undo());
+        assert_eq!(m.project.startgg_url, None);
+        assert!(m.redo());
+        assert_eq!(m.project.startgg_url.as_deref(), Some("https://www.start.gg/a"));
+    }
+
+    #[test]
+    fn a_dead_selection_moves_to_the_nearest_item() {
+        let mut m = sample_model();
+        let new_id = m.split_game("g3", 300.0).unwrap();
+        let sel = Selection::Game(new_id);
+        assert_eq!(m.resolve_selection(Some(&sel), 300.0), Some(sel.clone()));
+        m.undo();
+        let g3 = Some(Selection::Game("g3".into()));
+        assert_eq!(m.resolve_selection(Some(&sel), 300.0), g3);
+        let dead_set = Selection::Set("s77".into());
+        let s1 = Some(Selection::Set("s1".into()));
+        assert_eq!(m.resolve_selection(Some(&dead_set), 300.0), s1);
+        assert_eq!(m.resolve_selection(None, 300.0), None);
+    }
+
+    #[test]
+    fn approving_twice_is_one_undo_step() {
+        let mut m = sample_model();
+        assert!(m.set_game_checked("g1", true));
+        assert!(!m.set_game_checked("g1", true));
+        m.undo();
+        assert!(!m.can_undo());
     }
 
     #[test]

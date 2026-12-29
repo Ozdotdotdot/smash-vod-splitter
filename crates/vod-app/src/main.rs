@@ -1,22 +1,30 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod editor;
+mod export_view;
 mod image_util;
+mod menus;
+mod sidebar;
 mod text_edit;
 mod theme;
 mod timeline;
+mod welcome;
+mod widgets;
 
 use gpui::{
-    App, Bounds, Context, Entity, ExternalPaths, FocusHandle, Focusable, FontWeight, KeyDownEvent,
-    ObjectFit, PathPromptOptions, Pixels, SharedString, Window, WindowBounds, WindowOptions, div,
-    img, prelude::*, px, rgb, size,
+    App, Bounds, Context, DispatchPhase, Entity, ExternalPaths, FocusHandle, Focusable,
+    KeyDownEvent, MouseButton, MouseMoveEvent, MouseUpEvent, PathPromptOptions, Pixels,
+    PlatformInput, ScrollHandle, WeakEntity, Window, WindowBounds, WindowOptions, canvas, div,
+    point, prelude::*, px, size,
 };
 use gpui_platform::application;
 use std::cell::Cell;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use vod_core::export::{estimate_export_bytes, plan_export, run_export};
 use vod_core::ffmpeg::Ffmpeg;
@@ -27,13 +35,14 @@ use vod_core::scan::{ScanResult, scan_video};
 use vod_core::startgg::{align_games_to_bracket, apply_aligned_sets, fetch_bracket};
 use vod_core::store::{Store, video_id};
 use vod_core::types::{
-    BgraFrame, ExportJob, ExportMode, ExportState, Game, Project, RecentItem, ScanProgress,
-    VodSet, format_hms, format_timecode,
+    BgraFrame, ExportFile, ExportJob, ExportState, Game, Media, Project, RecentItem, ScanProgress,
+    VodSet,
 };
 
 use crate::image_util::{TexturePool, bgra_to_render_image};
-use crate::text_edit::InlinePrompt;
-use crate::timeline::{TimelineData, render_overview_timeline, render_zoomed_timeline};
+use crate::text_edit::{InlinePrompt, PromptSpec, TextInput};
+use crate::theme::{Theme, ThemeMode};
+use crate::timeline::{TimelineDrag, time_at};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ExportScope {
@@ -53,18 +62,49 @@ struct EdgeBatchResult {
     frames: Vec<Option<BgraFrame>>,
 }
 
+/// What the open export sheet would write, worked out once per change and not on every frame.
+struct ExportPlan {
+    files: Result<Vec<ExportFile>, String>,
+    bytes: u64,
+    folder_exists: bool,
+}
+
 struct ThumbResult {
     key: String,
     frame: BgraFrame,
 }
 
+/// URL, regrouped games and named sets.
+type StartGgOutcome = Result<(String, Vec<Game>, Vec<VodSet>), String>;
+
 enum StartGgTask {
     Running,
-    Done(Result<(String, String, Vec<Game>, Vec<VodSet>), String>),
+    Done(StartGgOutcome),
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tone {
+    Info,
+    Ok,
+    /// Stays until dismissed or replaced.
+    Error,
+}
+
+#[derive(Clone)]
+struct Status {
+    text: String,
+    tone: Tone,
+    at: Instant,
+}
+
+/// Files handed over by the desktop ("Open With"), waiting for the next tick.
+type OpenRequests = Arc<Mutex<Vec<PathBuf>>>;
+
+const STATUS_TTL: Duration = Duration::from_secs(8);
 
 struct VodSplitterApp {
     focus_handle: FocusHandle,
+    theme_mode: ThemeMode,
     ff: Result<Ffmpeg, String>,
     hw_encoder: String,
     store: Store,
@@ -73,6 +113,8 @@ struct VodSplitterApp {
     model: Option<EditorModel>,
     player: Option<VideoPlayer>,
     selected: Option<Selection>,
+    /// Start of the selection when it was last shown. Finds its nearest neighbour once it is gone.
+    selected_at: f64,
     last_frame_gen: u64,
     last_position: f64,
     last_playing: bool,
@@ -80,23 +122,44 @@ struct VodSplitterApp {
     textures: TexturePool,
     overview_bounds: Rc<Cell<Bounds<Pixels>>>,
     zoom_bounds: Rc<Cell<Bounds<Pixels>>>,
+    drag: TimelineDrag,
+    /// Seconds from the pointer to the grabbed cut, so a handle does not jump when grabbed.
+    drag_offset: f64,
+    /// Where the dragged handle is now. Becomes one trim when the button comes up.
+    drag_cut: Option<(Edge, f64)>,
+
+    open_requests: OpenRequests,
+
+    // Welcome form
+    onboarding_video: Option<PathBuf>,
+    onboarding_size: u64,
+    onboarding_url: TextInput,
+    onboarding_url_focused: bool,
+    /// The button went down in the focused field, so moving it selects text.
+    onboarding_url_dragging: bool,
 
     // Active scan state
     scanning_path: Option<PathBuf>,
     scan_cancel: Option<Arc<AtomicBool>>,
     scan_shared: Option<Arc<Mutex<ScanStatus>>>,
     scan_progress: Option<ScanProgress>,
+    confirm_rescan: bool,
+    /// The project being rescanned, to go back to when the scan is cancelled or fails.
+    rescan_from: Option<(EditorModel, Option<Selection>)>,
 
-    // Edge filmstrip state (3 start frames + 3 end frames)
+    // Edge filmstrip state (a frame step either side of each cut)
     edge_spacing_s: f64,
     edge_gen: u64,
     edge_cancel: Arc<AtomicBool>,
     edge_times: Vec<f64>,
+    /// The frames on screen are from before the last trim.
+    edge_loading: bool,
     edge_pending: Arc<Mutex<Option<EdgeBatchResult>>>,
 
     // Background game thumbnail queue
     thumb_queue: Arc<Mutex<Vec<ThumbResult>>>,
     thumb_cancel: Arc<AtomicBool>,
+    thumbs_requested: HashSet<String>,
 
     // Export modal state
     export_open: bool,
@@ -105,19 +168,39 @@ struct VodSplitterApp {
     export_shared: Option<Arc<Mutex<ExportJob>>>,
     export_job: Option<ExportJob>,
     export_error: Option<String>,
+    export_plan: Option<ExportPlan>,
+    /// Project and file name `export_job` came from. It can outlive its project on screen.
+    export_project_id: Option<String>,
+    export_source: String,
+    /// The export has not been looked at since it ended, so the top bar still offers it.
+    export_unseen: bool,
+
+    // Sidebar shows only items that need review
+    sidebar_review_only: bool,
+    sidebar_scroll: ScrollHandle,
+    /// Set until the selected row has been scrolled into view.
+    sidebar_reveal: Rc<Cell<bool>>,
 
     // Inline prompt overlay (rename / paste set names / start.gg URL)
     prompt: Option<Entity<InlinePrompt>>,
 
     // Background Start.gg sync + OCR task
     startgg_task: Option<Arc<Mutex<StartGgTask>>>,
+    /// Games as they were when the running match started, to spot edits made meanwhile.
+    startgg_snapshot: Vec<Game>,
+    /// Bracket to match as soon as the current scan or cached project is loaded.
+    pending_startgg_url: Option<String>,
 
-    // Toast / status message
-    status_msg: Option<String>,
+    status: Option<Status>,
 }
 
 impl VodSplitterApp {
-    fn new(window: &mut Window, cx: &mut Context<Self>, initial_file: Option<PathBuf>) -> Self {
+    fn new(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        initial_file: Option<PathBuf>,
+        open_requests: OpenRequests,
+    ) -> Self {
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
 
@@ -128,9 +211,12 @@ impl VodSplitterApp {
             .unwrap_or_else(|_| "none".to_string());
         let store = Store::open_default();
         let recents = store.list_recents();
+        let theme_mode = store.load_theme();
+        widgets::sync_window_appearance(theme_mode, cx);
 
         let mut app = Self {
             focus_handle,
+            theme_mode,
             ff,
             hw_encoder,
             store,
@@ -138,32 +224,55 @@ impl VodSplitterApp {
             model: None,
             player: None,
             selected: None,
+            selected_at: 0.0,
             last_frame_gen: 0,
             last_position: -1.0,
             last_playing: false,
             textures: TexturePool::default(),
             overview_bounds: Rc::new(Cell::new(Bounds::default())),
             zoom_bounds: Rc::new(Cell::new(Bounds::default())),
+            drag: TimelineDrag::None,
+            drag_offset: 0.0,
+            drag_cut: None,
+            open_requests,
+            onboarding_video: None,
+            onboarding_size: 0,
+            onboarding_url: TextInput::default(),
+            onboarding_url_focused: false,
+            onboarding_url_dragging: false,
             scanning_path: None,
             scan_cancel: None,
             scan_shared: None,
             scan_progress: None,
+            confirm_rescan: false,
+            rescan_from: None,
             edge_spacing_s: 0.5,
             edge_gen: 0,
             edge_cancel: Arc::new(AtomicBool::new(false)),
             edge_times: Vec::new(),
+            edge_loading: false,
             edge_pending: Arc::new(Mutex::new(None)),
             thumb_queue: Arc::new(Mutex::new(Vec::new())),
             thumb_cancel: Arc::new(AtomicBool::new(false)),
+            thumbs_requested: HashSet::new(),
             export_open: false,
             export_scope: ExportScope::SetsAndGames,
             export_cancel: None,
             export_shared: None,
             export_job: None,
             export_error: None,
+            export_plan: None,
+            export_project_id: None,
+            export_source: String::new(),
+            export_unseen: false,
+            sidebar_review_only: false,
+            sidebar_scroll: ScrollHandle::new(),
+            sidebar_reveal: Rc::new(Cell::new(false)),
             prompt: None,
             startgg_task: None,
-            status_msg: None,
+            startgg_snapshot: Vec::new(),
+            pending_startgg_url: None,
+            status: None,
         };
 
         // 60 Hz UI pump synchronizing player BGRA frames, scan progress, edge strips, thumbnails & exports.
@@ -184,14 +293,47 @@ impl VodSplitterApp {
 
         if let Some(p) = initial_file {
             if p.is_file() {
-                app.open_video(p, false, cx);
+                app.open_video(p, None, cx);
             }
         }
         app
     }
 
+    fn theme(&self) -> Theme {
+        Theme::for_mode(self.theme_mode)
+    }
+
+    fn set_theme(&mut self, mode: ThemeMode, cx: &mut Context<Self>) {
+        if self.theme_mode == mode {
+            return;
+        }
+        self.theme_mode = mode;
+        widgets::sync_window_appearance(mode, cx);
+        if let Err(e) = self.store.save_theme(mode) {
+            self.set_status(Tone::Error, format!("Could not save appearance: {e}"));
+        }
+        cx.notify();
+    }
+
+    fn set_status(&mut self, tone: Tone, text: impl Into<String>) {
+        self.status = Some(Status {
+            text: text.into(),
+            tone,
+            at: Instant::now(),
+        });
+    }
+
     fn tick(&mut self, cx: &mut Context<Self>) {
         let mut dirty = false;
+
+        let opened: Vec<PathBuf> = self
+            .open_requests
+            .lock()
+            .map(|mut q| q.drain(..).collect())
+            .unwrap_or_default();
+        if let Some(path) = opened.into_iter().find(|p| p.is_file()) {
+            self.accept_video(path, cx);
+        }
 
         // 1. Sync video player frame & timecode
         if let Some(player) = &self.player {
@@ -240,8 +382,10 @@ impl VodSplitterApp {
                     }
                 }
                 Err(msg) => {
+                    self.pending_startgg_url = None;
+                    self.return_from_rescan(cx);
                     if msg != "canceled" {
-                        self.status_msg = Some(format!("Scan failed: {msg}"));
+                        self.set_status(Tone::Error, format!("Scan failed: {msg}"));
                     }
                 }
             }
@@ -258,6 +402,7 @@ impl VodSplitterApp {
                         .map(|o| o.as_ref().and_then(bgra_to_render_image))
                         .collect();
                     self.edge_times = batch.times;
+                    self.edge_loading = false;
                     self.textures.set_edge_frames(imgs);
                     dirty = true;
                 }
@@ -291,15 +436,32 @@ impl VodSplitterApp {
         if let Some(finished_job) = finished_export {
             self.export_shared = None;
             self.export_cancel = None;
-            if let Some(m) = &mut self.model {
-                m.project.exports.insert(0, finished_job);
-                let _ = self.store.save_project(&m.project);
+            // The export may outlive its project on screen, so record it on the one it came from.
+            let id = self.export_project_id.clone();
+            match &mut self.model {
+                Some(m) if Some(&m.project.id) == id.as_ref() => {
+                    m.project.exports.insert(0, finished_job);
+                    self.save_now();
+                }
+                _ => {
+                    let saved = id.and_then(|id| self.store.load_project(&id).ok().flatten());
+                    if let Some(mut p) = saved {
+                        p.exports.insert(0, finished_job);
+                        if let Err(e) = self.store.save_project(&p) {
+                            self.set_status(Tone::Error, format!("Could not save project: {e}"));
+                        }
+                    }
+                }
             }
+            // The new files change what the next run would be called.
+            self.refresh_export_plan();
         }
 
         // 6. Sync background Start.gg + OCR alignment
+        // The match rebuilds every set, so it waits for an open prompt or drag that points at one.
         let mut sgg_done = None;
-        if let Some(task) = &self.startgg_task {
+        let busy = self.prompt.is_some() || self.drag != TimelineDrag::None;
+        if let Some(task) = self.startgg_task.as_ref().filter(|_| !busy) {
             if let Ok(guard) = task.try_lock() {
                 if let StartGgTask::Done(res) = &*guard {
                     sgg_done = Some(res.clone());
@@ -309,28 +471,22 @@ impl VodSplitterApp {
         if let Some(res) = sgg_done {
             self.startgg_task = None;
             match res {
-                Ok((url, tourney, games, sets)) => {
-                    let set_n = sets.len();
-                    let first_sel = if let Some(m) = &mut self.model {
-                        m.apply_startgg_alignment(games, sets, url);
-                        m.project
-                            .games
-                            .first()
-                            .map(|g| Selection::Game(g.id.clone()))
-                    } else {
-                        None
-                    };
-                    if self.model.is_some() {
-                        self.save_now();
-                        self.select_item(first_sel, false, cx);
-                    }
-                    self.status_msg = Some(format!("Matched {set_n} sets · {tourney}"));
-                }
-                Err(msg) => {
-                    self.status_msg = Some(format!("Start.gg: {msg}"));
-                }
+                Ok((url, mut games, sets)) => self.finish_startgg_sync(url, &mut games, sets, cx),
+                Err(msg) => self.set_status(Tone::Error, format!("Start.gg: {msg}")),
             }
             dirty = true;
+        }
+
+        if let Some(s) = &self.status {
+            if s.tone != Tone::Error && s.at.elapsed() > STATUS_TTL {
+                self.status = None;
+                dirty = true;
+            }
+        }
+
+        // Released here and not in `render`, which does not run while the window is hidden.
+        for img in self.textures.take_garbage() {
+            cx.drop_image(img, None);
         }
 
         if dirty {
@@ -343,18 +499,87 @@ impl VodSplitterApp {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("Open tournament VOD".into()),
+            prompt: Some("Choose VOD".into()),
         });
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(paths))) = rx.await {
                 if let Some(path) = paths.into_iter().next() {
                     let _ = this.update(cx, |app, cx| {
-                        app.open_video(path, false, cx);
+                        app.accept_video(path, cx);
                     });
                 }
             }
         })
         .detach();
+    }
+
+    /// Routes a picked, dropped or handed-over file. A saved project opens at once. Anything else
+    /// waits in the Welcome form, so a wrong file never starts a scan.
+    fn accept_video(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        cx.notify();
+        if let Some(m) = &self.model {
+            let id = match video_id(&path) {
+                Ok(id) => id,
+                Err(e) => {
+                    self.set_status(Tone::Error, format!("Could not read file: {e}"));
+                    return;
+                }
+            };
+            if id == m.project.id {
+                return;
+            }
+            if self.store.project_path(&id).is_file() {
+                self.open_video(path, None, cx);
+                return;
+            }
+            self.close_project();
+        } else {
+            self.status = None;
+        }
+        self.onboarding_size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        self.onboarding_video = Some(path);
+    }
+
+    fn on_welcome(&self) -> bool {
+        self.scan_shared.is_none() && self.model.is_none()
+    }
+
+    fn clear_onboarding_video(&mut self, cx: &mut Context<Self>) {
+        self.onboarding_video = None;
+        self.onboarding_size = 0;
+        cx.notify();
+    }
+
+    fn start_onboarding(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.onboarding_video.clone() else {
+            return;
+        };
+        if self.onboarding_url_blocks() {
+            return;
+        }
+        self.onboarding_url_focused = false;
+        let url = self.onboarding_link();
+        self.open_video(path, url, cx);
+    }
+
+    /// The typed bracket link, when it can be matched.
+    fn onboarding_link(&self) -> Option<String> {
+        let url = self.onboarding_url.value().trim();
+        welcome::link_ready(url).then(|| url.to_string())
+    }
+
+    /// The URL field holds something that cannot be matched.
+    fn onboarding_url_blocks(&self) -> bool {
+        !self.onboarding_url.value().trim().is_empty() && self.onboarding_link().is_none()
+    }
+
+    fn open_recent(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let url = self.onboarding_link();
+        let used = url.is_some();
+        self.open_video(path, url, cx);
+        if used && !self.on_welcome() {
+            self.onboarding_url.clear();
+        }
     }
 
     fn choose_output_dir(&mut self, cx: &mut Context<Self>) {
@@ -370,7 +595,9 @@ impl VodSplitterApp {
                     let _ = this.update(cx, |app, cx| {
                         if let Some(m) = &mut app.model {
                             m.project.output_dir = Some(dir);
-                            let _ = app.store.save_project(&m.project);
+                            app.export_error = None;
+                            app.save_now();
+                            app.refresh_export_plan();
                             cx.notify();
                         }
                     });
@@ -380,55 +607,90 @@ impl VodSplitterApp {
         .detach();
     }
 
-    fn open_video(&mut self, path: PathBuf, force_rescan: bool, cx: &mut Context<Self>) {
+    /// Opens a saved project or scans the file. `startgg_url` is matched once games are loaded.
+    fn open_video(
+        &mut self,
+        path: PathBuf,
+        startgg_url: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        cx.notify();
         let Ok(ff) = self.ff.clone() else {
-            self.status_msg = Some("FFmpeg was not found on this machine.".to_string());
-            cx.notify();
+            self.set_status(Tone::Error, "FFmpeg not found");
             return;
         };
-
-        self.cancel_scan();
-        self.thumb_cancel.store(true, Ordering::SeqCst);
-        self.edge_cancel.store(true, Ordering::SeqCst);
-        self.player = None;
-        self.textures.clear_all();
-        self.status_msg = None;
-        self.export_open = false;
-        self.export_job = None;
-
         let id = match video_id(&path) {
             Ok(id) => id,
             Err(e) => {
-                self.status_msg = Some(format!("Could not read file: {e}"));
-                cx.notify();
+                self.set_status(Tone::Error, format!("Could not read file: {e}"));
                 return;
             }
         };
-
-        if !force_rescan {
-            if let Ok(Some(mut saved)) = self.store.load_project(&id) {
-                saved.path = path.clone();
-                if let Ok(media) = ff.probe(&path) {
-                    saved.media = media;
-                    self.load_editor_project(saved, cx);
-                    return;
-                }
-            }
-        }
-
         let media = match ff.probe(&path) {
             Ok(m) => m,
             Err(e) => {
-                self.status_msg = Some(format!("{e}"));
-                cx.notify();
+                self.set_status(Tone::Error, e.to_string());
                 return;
             }
         };
 
+        self.stop_scan();
+        self.rescan_from = None;
+        self.close_project();
+        self.pending_startgg_url = startgg_url;
+
+        if let Ok(Some(mut saved)) = self.store.load_project(&id) {
+            saved.path = path;
+            saved.media = media;
+            self.load_editor_model(EditorModel::new(saved), None, cx);
+            self.run_pending_match(cx);
+            return;
+        }
+        self.start_scan(ff, path, media);
+    }
+
+    /// Scans the open VOD again. The project stays aside until the new scan is in.
+    fn rescan(&mut self, cx: &mut Context<Self>) {
+        cx.notify();
+        self.confirm_rescan = false;
+        let (Some(m), Ok(ff)) = (&self.model, self.ff.clone()) else {
+            return;
+        };
+        let path = m.project.path.clone();
+        let media = match ff.probe(&path) {
+            Ok(m) => m,
+            Err(e) => {
+                self.set_status(Tone::Error, e.to_string());
+                return;
+            }
+        };
+        if !self.save_now() {
+            return;
+        }
+        let selected = self.selected.take();
+        let model = self.model.take();
+        self.close_project();
+        self.rescan_from = model.map(|m| (m, selected));
+        self.start_scan(ff, path, media);
+    }
+
+    /// Puts the project that was being rescanned back on screen.
+    fn return_from_rescan(&mut self, cx: &mut Context<Self>) {
+        let Some((mut model, selected)) = self.rescan_from.take() else {
+            return;
+        };
+        // An export that ended meanwhile was recorded on disk.
+        if let Ok(Some(saved)) = self.store.load_project(&model.project.id) {
+            model.project.exports = saved.exports;
+        }
+        self.load_editor_model(model, selected, cx);
+    }
+
+    fn start_scan(&mut self, ff: Ffmpeg, path: PathBuf, media: Media) {
         // Launch background scan
         let cancel = Arc::new(AtomicBool::new(false));
         let shared = Arc::new(Mutex::new(ScanStatus::Running(ScanProgress {
-            phase: "Finding the game screen".into(),
+            phase: "Starting".into(),
             overall: 0.0,
             phase_progress: 0.0,
             scanned_to: 0.0,
@@ -439,8 +701,6 @@ impl VodSplitterApp {
         self.scanning_path = Some(path.clone());
         self.scan_cancel = Some(Arc::clone(&cancel));
         self.scan_shared = Some(Arc::clone(&shared));
-        self.model = None;
-        self.selected = None;
 
         let marks_dir = self.store.marks_dir();
         std::thread::spawn(move || {
@@ -464,88 +724,198 @@ impl VodSplitterApp {
                 *guard = final_status;
             }
         });
-        cx.notify();
     }
 
     fn finish_scan(&mut self, path: PathBuf, res: ScanResult, cx: &mut Context<Self>) {
         let Ok(ff) = self.ff.clone() else { return };
-        let Ok(media) = ff.probe(&path) else { return };
-        let id = video_id(&path).unwrap_or_else(|_| "project".to_string());
+        let read = ff
+            .probe(&path)
+            .map_err(|e| e.to_string())
+            .and_then(|m| Ok((m, video_id(&path).map_err(|e| e.to_string())?)));
+        let (media, id) = match read {
+            Ok(v) => v,
+            Err(e) => {
+                self.return_from_rescan(cx);
+                self.set_status(Tone::Error, format!("Could not read file: {e}"));
+                return;
+            }
+        };
+        self.rescan_from = None;
+        let before = self.store.load_project(&id).ok().flatten();
         let mut proj = Project::new(id, path, media);
+        if let Some(before) = before {
+            keep_settings(&mut proj, before);
+        }
         proj.games = res.games;
         proj.sets = res.sets;
         proj.signal = res.signal;
         proj.warnings = res.warnings;
-        let _ = self.store.save_project(&proj);
-        self.recents = self.store.list_recents();
-        self.status_msg = Some(format!(
-            "{:.1}m scanned in {:.2}s ({:.0}x) · {} sets · {} games",
-            proj.media.duration / 60.0,
+        let summary = format!(
+            "Scanned in {:.1}s · {:.0}x",
             res.total_seconds,
-            proj.media.duration / res.total_seconds.max(0.01),
-            proj.sets.len(),
-            proj.games.len()
-        ));
-        self.load_editor_project(proj, cx);
+            proj.media.duration / res.total_seconds.max(0.01)
+        );
+        self.load_editor_model(EditorModel::new(proj), None, cx);
+        if self.save_now() {
+            self.set_status(Tone::Info, summary);
+        }
+        self.run_pending_match(cx);
     }
 
-    fn load_editor_project(&mut self, proj: Project, cx: &mut Context<Self>) {
+    /// Starts the bracket match that was requested together with this VOD.
+    fn run_pending_match(&mut self, cx: &mut Context<Self>) {
+        let Some(url) = self.pending_startgg_url.take() else {
+            return;
+        };
+        let url = url.trim().to_string();
+        if url.is_empty() {
+            return;
+        }
+        let saved_url = self
+            .model
+            .as_ref()
+            .and_then(|m| m.project.startgg_url.as_deref());
+        if self.bracket_matched() && saved_url == Some(url.as_str()) {
+            // Matching again would replace set edits made since. The Start.gg button still can.
+            self.set_status(Tone::Ok, "Bracket already matched");
+            return;
+        }
+        self.run_startgg_sync(url, cx);
+    }
+
+    /// The sets on screen come from a bracket. A rescan keeps the URL but not the matched sets.
+    fn bracket_matched(&self) -> bool {
+        self.model.as_ref().is_some_and(|m| {
+            m.project.startgg_url.is_some() && m.project.sets.iter().any(|s| !s.label.is_empty())
+        })
+    }
+
+    /// Saves and unloads the current project. A running export carries on.
+    fn close_project(&mut self) {
+        let saved = self.save_now();
+        self.thumb_cancel.store(true, Ordering::SeqCst);
+        self.edge_cancel.store(true, Ordering::SeqCst);
+        self.edge_gen += 1;
+        self.edge_times.clear();
+        self.edge_loading = false;
+        self.thumbs_requested.clear();
+        self.drag = TimelineDrag::None;
+        self.drag_cut = None;
+        self.confirm_rescan = false;
+        if let Ok(mut q) = self.thumb_queue.lock() {
+            q.clear();
+        }
+        self.player = None;
+        self.textures.clear_all();
+        self.model = None;
+        self.selected = None;
+        self.startgg_task = None;
+        self.startgg_snapshot.clear();
+        self.pending_startgg_url = None;
+        self.prompt = None;
+        self.export_open = false;
+        self.export_plan = None;
+        self.export_error = None;
+        if self.export_shared.is_none() {
+            self.export_job = None;
+        }
+        self.sidebar_review_only = false;
+        if saved {
+            self.status = None;
+        }
+    }
+
+    /// Shows `model`, with `selected` or else its first game selected.
+    fn load_editor_model(
+        &mut self,
+        model: EditorModel,
+        selected: Option<Selection>,
+        cx: &mut Context<Self>,
+    ) {
         let Ok(ff) = self.ff.clone() else { return };
-        let player = VideoPlayer::new(ff.clone(), proj.path.clone(), proj.media.clone());
-        let first_sel = proj
-            .games
-            .first()
-            .map(|g| Selection::Game(g.id.clone()))
+        let proj = &model.project;
+        if self.onboarding_video.as_ref() == Some(&proj.path) {
+            self.onboarding_video = None;
+            self.onboarding_size = 0;
+            self.onboarding_url.clear();
+        }
+        self.onboarding_url_focused = false;
+        let first_sel = selected
+            .or_else(|| proj.games.first().map(|g| Selection::Game(g.id.clone())))
             .or_else(|| proj.sets.first().map(|s| Selection::Set(s.id.clone())));
 
-        let path = proj.path.clone();
-        let media = proj.media.clone();
-        let games_for_thumbs: Vec<(String, f64)> = proj
-            .games
-            .iter()
-            .map(|g| (g.id.clone(), (g.go + 2.0).min(g.end)))
-            .collect();
-
-        self.model = Some(EditorModel::new(proj));
-        self.player = Some(player);
+        self.player = Some(VideoPlayer::new(ff, proj.path.clone(), proj.media.clone()));
+        self.model = Some(model);
         self.last_frame_gen = 0;
-        self.select_item(first_sel, true, cx);
-
-        // Pre-warm game list thumbnails in background batches (instant sidebar visuals!)
+        self.sidebar_scroll.set_offset(point(px(0.0), px(0.0)));
         self.thumb_cancel = Arc::new(AtomicBool::new(false));
+        self.select_item(first_sel, true, cx);
+        self.queue_thumbs();
+    }
+
+    /// Decodes sidebar thumbnails, in the background, for every game that has none yet.
+    fn queue_thumbs(&mut self) {
+        let (Some(m), Ok(ff)) = (&self.model, self.ff.clone()) else {
+            return;
+        };
+        let mut wanted: Vec<(String, f64)> = Vec::new();
+        for g in &m.project.games {
+            if !self.textures.has_thumb(&g.id) && self.thumbs_requested.insert(g.id.clone()) {
+                wanted.push((g.id.clone(), (g.go + 2.0).min(g.end)));
+            }
+        }
+        if wanted.is_empty() {
+            return;
+        }
+        let path = m.project.path.clone();
+        let media = m.project.media.clone();
         let cancel = Arc::clone(&self.thumb_cancel);
         let queue = Arc::clone(&self.thumb_queue);
         std::thread::spawn(move || {
-            for (gid, t) in games_for_thumbs {
+            for (key, t) in wanted {
                 if cancel.load(Ordering::Relaxed) {
                     return;
                 }
-                if let Ok(frame) = ff.extract_bgra_frame(&path, &media, t, 160) {
+                let Ok(frame) = ff.extract_bgra_frame(&path, &media, t, 160) else {
+                    continue;
+                };
+                if let Ok(mut q) = queue.lock() {
+                    // Checked under the lock, so a closed project's frame never lands in the next.
                     if !cancel.load(Ordering::Relaxed) {
-                        if let Ok(mut q) = queue.lock() {
-                            q.push(ThumbResult { key: gid, frame });
-                        }
+                        q.push(ThumbResult { key, frame });
                     }
                 }
             }
         });
-        cx.notify();
     }
 
-    fn cancel_scan(&mut self) {
+    fn stop_scan(&mut self) {
         if let Some(c) = self.scan_cancel.take() {
             c.store(true, Ordering::SeqCst);
         }
         self.scan_shared = None;
         self.scan_progress = None;
         self.scanning_path = None;
+        self.pending_startgg_url = None;
     }
 
-    fn save_now(&mut self) {
-        if let Some(m) = &self.model {
-            let _ = self.store.save_project(&m.project);
-            self.recents = self.store.list_recents();
+    fn cancel_scan(&mut self, cx: &mut Context<Self>) {
+        self.stop_scan();
+        self.return_from_rescan(cx);
+        cx.notify();
+    }
+
+    /// `false` when the project could not be written. The error is then on screen.
+    fn save_now(&mut self) -> bool {
+        let Some(m) = &self.model else {
+            return true;
+        };
+        if let Err(e) = self.store.save_project(&m.project) {
+            self.set_status(Tone::Error, format!("Could not save project: {e}"));
+            return false;
         }
+        self.recents = self.store.list_recents();
+        true
     }
 
     fn selected_range(&self) -> Option<(f64, f64)> {
@@ -567,56 +937,39 @@ impl VodSplitterApp {
     }
 
     fn active_selection_banner(&self) -> String {
-        let Some(m) = &self.model else {
+        let (Some(m), Some(sel)) = (&self.model, &self.selected) else {
             return String::new();
         };
-        match self.selected.as_ref() {
-            Some(Selection::Game(gid)) => {
-                let Some(g) = m.project.games.iter().find(|g| &g.id == gid) else {
-                    return String::new();
+        let set_title = |sid: &str| {
+            let i = m.project.sets.iter().position(|s| s.id == sid)?;
+            let label = &m.project.sets[i].label;
+            Some(if label.is_empty() {
+                format!("Set {}", i + 1)
+            } else {
+                label.clone()
+            })
+        };
+        let title = match sel {
+            Selection::Set(sid) => set_title(sid),
+            Selection::Game(gid) => m.project.games.iter().find(|g| &g.id == gid).map(|g| {
+                let Some(title) = g.set_id.as_deref().and_then(set_title) else {
+                    return "Game".to_string();
                 };
-                if let Some(sid) = &g.set_id {
-                    let s_idx = m.project.sets.iter().position(|s| &s.id == sid).unwrap_or(0);
-                    let set_title = m.project.sets.get(s_idx).map(|s| {
-                        if s.label.is_empty() {
-                            format!("Set {}", s_idx + 1)
-                        } else {
-                            s.label.clone()
-                        }
-                    }).unwrap_or_default();
-                    let g_num = m
-                        .project
-                        .games
-                        .iter()
-                        .filter(|x| x.set_id.as_deref() == Some(sid.as_str()))
-                        .position(|x| &x.id == gid)
-                        .map(|i| i + 1)
-                        .unwrap_or(1);
-                    format!("{set_title} · Game {g_num}")
-                } else {
-                    "Game".to_string()
-                }
-            }
-            Some(Selection::Set(sid)) => {
-                let s_idx = m.project.sets.iter().position(|s| &s.id == sid).unwrap_or(0);
-                m.project
-                    .sets
-                    .get(s_idx)
-                    .map(|s| {
-                        if s.label.is_empty() {
-                            format!("Set {}", s_idx + 1)
-                        } else {
-                            s.label.clone()
-                        }
-                    })
-                    .unwrap_or_default()
-            }
-            None => String::new(),
-        }
+                let mut members = m.project.games.iter().filter(|x| x.set_id == g.set_id);
+                let n = members.position(|x| &x.id == gid).unwrap_or(0) + 1;
+                format!("{title} · Game {n}")
+            }),
+        };
+        title.unwrap_or_default()
     }
 
     fn select_item(&mut self, sel: Option<Selection>, seek_to_start: bool, cx: &mut Context<Self>) {
-        self.selected = sel;
+        if self.selected != sel {
+            self.selected = sel;
+            // The old item's frames must not pass for the new one's.
+            self.textures.set_edge_frames(Vec::new());
+        }
+        self.sidebar_reveal.set(true);
         if seek_to_start {
             if let Some((start, _)) = self.selected_range() {
                 if let Some(p) = &self.player {
@@ -631,31 +984,24 @@ impl VodSplitterApp {
     fn refresh_edge_frames(&mut self) {
         self.edge_cancel.store(true, Ordering::SeqCst);
         let Some((start, end)) = self.selected_range() else {
+            self.edge_gen += 1;
             self.edge_times.clear();
+            self.edge_loading = false;
             self.textures.set_edge_frames(Vec::new());
             return;
         };
+        self.selected_at = start;
         let Some(m) = &self.model else { return };
         let Ok(ff) = self.ff.clone() else { return };
 
-        let step = if self.edge_spacing_s <= 0.0 {
-            m.project.media.frame_step()
-        } else {
-            self.edge_spacing_s
-        };
+        let step = self.edge_step();
         let dur = m.project.media.duration;
-        let times = vec![
-            (start - step).clamp(0.0, dur),
-            start.clamp(0.0, dur),
-            (start + step).clamp(0.0, dur),
-            (end - step).clamp(0.0, dur),
-            end.clamp(0.0, dur),
-            (end + step).clamp(0.0, dur),
-        ];
+        let times = editor::edge_times(start, end, step, dur).to_vec();
 
         self.edge_gen += 1;
         let gen_id = self.edge_gen;
         self.edge_times = times.clone();
+        self.edge_loading = true;
         let cancel = Arc::new(AtomicBool::new(false));
         self.edge_cancel = Arc::clone(&cancel);
 
@@ -664,18 +1010,28 @@ impl VodSplitterApp {
         let pending = Arc::clone(&self.edge_pending);
 
         std::thread::spawn(move || {
-            if let Ok(frames) = ff.extract_bgra_batch(&path, &media, &times, 240, &cancel) {
-                if !cancel.load(Ordering::Relaxed) {
-                    if let Ok(mut guard) = pending.lock() {
-                        *guard = Some(EdgeBatchResult {
-                            gen_id,
-                            times,
-                            frames,
-                        });
-                    }
-                }
+            let decoded = ff.extract_bgra_batch(&path, &media, &times, 240, &cancel);
+            // A cancelled batch has a newer one behind it. A failed one still clears the old frames.
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            let frames = decoded.unwrap_or_else(|_| vec![None; times.len()]);
+            if let Ok(mut guard) = pending.lock() {
+                *guard = Some(EdgeBatchResult {
+                    gen_id,
+                    times,
+                    frames,
+                });
             }
         });
+    }
+
+    /// Seconds between edge frames, and the size of one nudge.
+    fn edge_step(&self) -> f64 {
+        match &self.model {
+            Some(m) if self.edge_spacing_s <= 0.0 => m.project.media.frame_step(),
+            _ => self.edge_spacing_s,
+        }
     }
 
     fn trim_selected(&mut self, edge: Edge, new_t: f64, cx: &mut Context<Self>) {
@@ -690,8 +1046,12 @@ impl VodSplitterApp {
         };
         if changed {
             self.save_now();
-            if let Some(p) = &self.player {
-                p.seek(new_t);
+            // The model may have stopped the cut short of `new_t`.
+            if let (Some((s, e)), Some(p)) = (self.selected_range(), &self.player) {
+                p.seek(match edge {
+                    Edge::Start => s,
+                    Edge::End => e,
+                });
             }
             self.refresh_edge_frames();
             cx.notify();
@@ -728,7 +1088,7 @@ impl VodSplitterApp {
         if let Some(n) = next {
             self.select_item(Some(n), true, cx);
         } else {
-            self.status_msg = Some("All items checked! Ready to export.".to_string());
+            self.set_status(Tone::Ok, "Nothing left to review");
             cx.notify();
         }
     }
@@ -741,7 +1101,7 @@ impl VodSplitterApp {
         if let Some(n) = next {
             self.select_item(Some(n), true, cx);
         } else {
-            self.status_msg = Some("No remaining items flagged for check.".to_string());
+            self.set_status(Tone::Ok, "Nothing left to review");
             cx.notify();
         }
     }
@@ -767,12 +1127,17 @@ impl VodSplitterApp {
         let weak = cx.entity().downgrade();
         let weak2 = weak.clone();
         let sel_c = sel.clone();
+        let theme = self.theme();
         let prompt = cx.new(|cx| {
             InlinePrompt::new(
-                title,
-                "Folder / clip filename",
-                initial,
-                false,
+                PromptSpec {
+                    title: title.into(),
+                    placeholder: "Name".into(),
+                    action: "Save".into(),
+                    initial,
+                    multiline: false,
+                },
+                theme,
                 window,
                 cx,
                 move |val, w, cx| {
@@ -817,12 +1182,17 @@ impl VodSplitterApp {
         };
         let weak = cx.entity().downgrade();
         let weak2 = weak.clone();
+        let theme = self.theme();
         let prompt = cx.new(|cx| {
             InlinePrompt::new(
-                "Paste Set Names",
-                "One set title per line",
-                String::new(),
-                true,
+                PromptSpec {
+                    title: "Set Names".into(),
+                    placeholder: "One per line".into(),
+                    action: "Apply".into(),
+                    initial: String::new(),
+                    multiline: true,
+                },
+                theme,
                 window,
                 cx,
                 move |val, w, cx| {
@@ -830,8 +1200,10 @@ impl VodSplitterApp {
                         app.prompt = None;
                         if let Some(m) = &mut app.model {
                             let n = m.paste_set_labels(&start_set, &val);
-                            app.save_now();
-                            app.status_msg = Some(format!("Named {n} set(s)."));
+                            if app.save_now() {
+                                let named = format!("Named {}", widgets::count(n, "set"));
+                                app.set_status(Tone::Ok, named);
+                            }
                         }
                         app.focus_handle.focus(w, cx);
                         cx.notify();
@@ -858,12 +1230,17 @@ impl VodSplitterApp {
             .unwrap_or_default();
         let weak = cx.entity().downgrade();
         let weak2 = weak.clone();
+        let theme = self.theme();
         let prompt = cx.new(|cx| {
             InlinePrompt::new(
-                "Sync Start.gg Bracket",
-                "Paste Start.gg bracket or event URL (Cmd/Ctrl+V)",
-                initial,
-                false,
+                PromptSpec {
+                    title: "Start.gg URL".into(),
+                    placeholder: welcome::URL_PLACEHOLDER.into(),
+                    action: "Match".into(),
+                    initial,
+                    multiline: false,
+                },
+                theme,
                 window,
                 cx,
                 move |val, w, cx| {
@@ -894,15 +1271,21 @@ impl VodSplitterApp {
         let Some(m) = &self.model else { return };
         let Ok(ff) = self.ff.clone() else { return };
         let games_in = m.project.games.clone();
+        if games_in.is_empty() {
+            self.set_status(Tone::Error, "Start.gg: no games to match");
+            cx.notify();
+            return;
+        }
         let path = m.project.path.clone();
         let media = m.project.media.clone();
 
         let task = Arc::new(Mutex::new(StartGgTask::Running));
         self.startgg_task = Some(Arc::clone(&task));
-        self.status_msg = Some("Fetching Start.gg bracket & reading player tags…".into());
+        self.startgg_snapshot = games_in.clone();
+        self.status = None;
 
         std::thread::spawn(move || {
-            let outcome = (|| -> Result<(String, String, Vec<Game>, Vec<VodSet>), String> {
+            let outcome = (|| -> StartGgOutcome {
                 let bracket = fetch_bracket(&url)?;
                 let ocr = read_game_players(&ff, &path, &media, &games_in);
                 let mut games = games_in;
@@ -911,10 +1294,10 @@ impl VodSplitterApp {
                 }
                 let aligned = align_games_to_bracket(&games, &bracket, &ocr);
                 if aligned.is_empty() {
-                    return Err("Could not match VOD games to bracket sets.".into());
+                    return Err("no bracket sets fit these games".into());
                 }
                 let sets = apply_aligned_sets(&mut games, &aligned, media.duration);
-                Ok((url, bracket.tournament_name, games, sets))
+                Ok((url, games, sets))
             })();
             if let Ok(mut guard) = task.lock() {
                 *guard = StartGgTask::Done(outcome);
@@ -923,43 +1306,111 @@ impl VodSplitterApp {
         cx.notify();
     }
 
+    fn finish_startgg_sync(
+        &mut self,
+        url: String,
+        games: &mut Vec<Game>,
+        sets: Vec<VodSet>,
+        cx: &mut Context<Self>,
+    ) {
+        let snapshot = std::mem::take(&mut self.startgg_snapshot);
+        let Some(m) = &mut self.model else { return };
+        if !keep_edits(games, &snapshot, &m.project.games) {
+            self.set_status(Tone::Error, "Start.gg: games changed while matching, run it again");
+            return;
+        }
+        let matched = games.iter().filter(|g| g.set_id.is_some()).count();
+        let summary = format!(
+            "Matched {} · {}",
+            widgets::count(sets.len(), "set"),
+            widgets::count(matched, "game")
+        );
+        m.apply_startgg_alignment(std::mem::take(games), sets, url);
+        // Set ids are rebuilt by the match, so the same id can now be another set.
+        let was = match &self.selected {
+            Some(Selection::Set(_)) => Some(Selection::Set(String::new())),
+            sel => sel.clone(),
+        };
+        let keep = m.resolve_selection(was.as_ref(), self.selected_at);
+        let saved = self.save_now();
+        self.select_item(keep, false, cx);
+        self.refresh_export_plan();
+        if saved {
+            self.set_status(Tone::Ok, summary);
+        }
+    }
+
+    /// Included games and sets that the chosen scope covers.
+    fn export_ids(&self, p: &Project) -> (Vec<String>, Vec<String>) {
+        let games = || {
+            let kept = p.games.iter().filter(|g| g.included);
+            kept.map(|g| g.id.clone()).collect()
+        };
+        let sets = || {
+            let kept = p.sets.iter().filter(|s| s.included);
+            kept.map(|s| s.id.clone()).collect()
+        };
+        match self.export_scope {
+            ExportScope::SetsAndGames => (games(), sets()),
+            ExportScope::SetsOnly => (Vec::new(), sets()),
+            ExportScope::GamesOnly => (games(), Vec::new()),
+        }
+    }
+
+    /// Works out the open sheet's file list. It checks the disk for every name.
+    fn refresh_export_plan(&mut self) {
+        let Some(m) = self.model.as_ref().filter(|_| self.export_open) else {
+            self.export_plan = None;
+            return;
+        };
+        let p = &m.project;
+        let (game_ids, set_ids) = self.export_ids(p);
+        self.export_plan = p.output_dir.as_ref().map(|dir| {
+            let files = plan_export(p, &game_ids, &set_ids, dir, p.export_mode);
+            ExportPlan {
+                bytes: files
+                    .as_ref()
+                    .map_or(0, |f| estimate_export_bytes(f, &p.media, p.export_mode)),
+                files: files.map_err(|e| e.to_string()),
+                folder_exists: dir.is_dir(),
+            }
+        });
+    }
+
+    fn open_export_sheet(&mut self, cx: &mut Context<Self>) {
+        self.export_open = true;
+        self.export_error = None;
+        self.refresh_export_plan();
+        cx.notify();
+    }
+
+    fn close_export_sheet(&mut self, cx: &mut Context<Self>) {
+        self.export_open = false;
+        self.export_plan = None;
+        if self.export_shared.is_none() {
+            self.export_unseen = false;
+            if self.export_is_foreign() {
+                self.export_job = None;
+            }
+        }
+        cx.notify();
+    }
+
+    /// The current export came from another project than the one on screen.
+    fn export_is_foreign(&self) -> bool {
+        self.model.as_ref().map(|m| &m.project.id) != self.export_project_id.as_ref()
+    }
+
     fn start_export(&mut self, cx: &mut Context<Self>) {
         let Some(m) = &self.model else { return };
         let Ok(ff) = self.ff.clone() else { return };
         let Some(out_dir) = m.project.output_dir.clone() else {
-            self.export_error = Some("Choose an output folder first.".to_string());
+            self.export_error = Some("Choose an output folder".to_string());
             cx.notify();
             return;
         };
-
-        let mut set_ids = Vec::new();
-        let mut game_ids = Vec::new();
-        if matches!(
-            self.export_scope,
-            ExportScope::SetsAndGames | ExportScope::SetsOnly
-        ) {
-            set_ids = m
-                .project
-                .sets
-                .iter()
-                .filter(|s| s.included)
-                .map(|s| s.id.clone())
-                .collect();
-        }
-        if matches!(
-            self.export_scope,
-            ExportScope::SetsAndGames | ExportScope::GamesOnly
-        ) {
-            game_ids = m
-                .project
-                .games
-                .iter()
-                .filter(|g| g.included)
-                .map(|g| g.id.clone())
-                .collect();
-        }
-
         let mode = m.project.export_mode;
+        let (game_ids, set_ids) = self.export_ids(&m.project);
         let files = match plan_export(&m.project, &game_ids, &set_ids, &out_dir, mode) {
             Ok(f) => f,
             Err(e) => {
@@ -970,6 +1421,9 @@ impl VodSplitterApp {
         };
 
         self.export_error = None;
+        self.export_project_id = Some(m.project.id.clone());
+        self.export_source = file_name(&m.project.path);
+        self.export_unseen = true;
         let job = ExportJob {
             id: format!("exp-{}", vod_core::types::now_unix()),
             state: ExportState::Running,
@@ -1003,2121 +1457,343 @@ impl VodSplitterApp {
         cx.notify();
     }
 
+    /// Undo and redo are for the editor itself, never for a project behind a sheet or prompt.
+    fn can_edit(&self) -> bool {
+        self.model.is_some()
+            && self.prompt.is_none()
+            && !self.export_open
+            && self.drag == TimelineDrag::None
+    }
+
+    fn undo(&mut self, cx: &mut Context<Self>) {
+        if self.can_edit() && self.model.as_mut().is_some_and(|m| m.undo()) {
+            // A message such as "Matched 3 sets" is about what was just taken back.
+            self.status = None;
+            self.after_edit(cx);
+        }
+    }
+
+    fn redo(&mut self, cx: &mut Context<Self>) {
+        if self.can_edit() && self.model.as_mut().is_some_and(|m| m.redo()) {
+            self.status = None;
+            self.after_edit(cx);
+        }
+    }
+
+    /// Saves and redraws after games or sets came, went or moved. A selection that no longer
+    /// exists moves to its nearest neighbour.
+    fn after_edit(&mut self, cx: &mut Context<Self>) {
+        self.save_now();
+        let keep = self
+            .model
+            .as_ref()
+            .and_then(|m| m.resolve_selection(self.selected.as_ref(), self.selected_at));
+        self.select_item(keep, false, cx);
+        self.queue_thumbs();
+    }
+
+    fn toggle_play(&mut self, cx: &mut Context<Self>) {
+        if let Some(p) = &self.player {
+            p.toggle_play();
+            cx.notify();
+        }
+    }
+
+    fn toggle_mute(&mut self, cx: &mut Context<Self>) {
+        if let Some(p) = &self.player {
+            p.toggle_mute();
+            cx.notify();
+        }
+    }
+
+    /// Skips without stopping playback.
+    fn seek_by(&self, seconds: f64) {
+        if let Some(p) = &self.player {
+            p.seek_keep_playing(p.current_time() + seconds);
+        }
+    }
+
+    /// Steps single frames, which pauses.
+    fn seek_frames(&self, frames: f64) {
+        if let (Some(m), Some(p)) = (&self.model, &self.player) {
+            p.seek(p.current_time() + frames * m.project.media.frame_step());
+        }
+    }
+
+    fn seek(&self, at: f64) {
+        if let Some(p) = &self.player {
+            p.seek(at);
+        }
+    }
+
+    /// `selected_range`, with a handle that is being dragged where the pointer has it.
+    fn shown_range(&self) -> Option<(f64, f64)> {
+        let (s, e) = self.selected_range()?;
+        Some(match self.drag_cut {
+            Some((Edge::Start, at)) => (at, e),
+            Some((Edge::End, at)) => (s, at),
+            None => (s, e),
+        })
+    }
+
+    /// Time range of the zoomed strip. Follows the saved cut, so it holds still during a drag.
+    fn zoom_window(&self) -> Option<(f64, f64)> {
+        let (start, end) = self.selected_range()?;
+        let dur = self.model.as_ref()?.project.media.duration;
+        let from = (start - 30.0).max(0.0);
+        Some((from, (end + 30.0).min(dur).max(from + 5.0)))
+    }
+
+    /// Time under window position `x` on the strip that `drag` belongs to.
+    fn drag_time(&self, drag: TimelineDrag, x: Pixels) -> Option<f64> {
+        let (bounds, range) = match drag {
+            TimelineDrag::None => return None,
+            TimelineDrag::Overview => {
+                let dur = self.model.as_ref()?.project.media.duration;
+                (self.overview_bounds.get(), (0.0, dur.max(1.0)))
+            }
+            _ => (self.zoom_bounds.get(), self.zoom_window()?),
+        };
+        (f32::from(bounds.size.width) > 1.0).then(|| time_at(x, bounds, range))
+    }
+
+    /// Mouse-down on a timeline.
+    fn grab_timeline(&mut self, drag: TimelineDrag, x: Pixels, cx: &mut Context<Self>) {
+        let Some(at) = self.drag_time(drag, x) else {
+            return;
+        };
+        let (start, end) = self.selected_range().unwrap_or_default();
+        self.drag = drag;
+        self.drag_cut = None;
+        match drag {
+            TimelineDrag::Overview => {
+                self.seek(at);
+                // Only the press selects. Dragging on across other games just scrubs.
+                let hit = self.model.as_ref().and_then(|m| {
+                    let mut games = m.project.games.iter();
+                    games.find(|g| (g.start..=g.end).contains(&at))
+                });
+                let hit = hit.map(|g| Selection::Game(g.id.clone()));
+                if hit.is_some() && hit != self.selected {
+                    self.select_item(hit, false, cx);
+                }
+            }
+            TimelineDrag::ZoomStart => {
+                self.drag_offset = start - at;
+                self.seek(start);
+            }
+            TimelineDrag::ZoomEnd => {
+                self.drag_offset = end - at;
+                self.seek(end);
+            }
+            _ => self.seek(at),
+        }
+        cx.notify();
+    }
+
+    fn drag_timeline(&mut self, x: Pixels, cx: &mut Context<Self>) {
+        let Some(at) = self.drag_time(self.drag, x) else {
+            return;
+        };
+        let edge = match self.drag {
+            TimelineDrag::ZoomStart => Edge::Start,
+            TimelineDrag::ZoomEnd => Edge::End,
+            _ => {
+                self.seek(at);
+                cx.notify();
+                return;
+            }
+        };
+        let cut = self
+            .model
+            .as_ref()
+            .zip(self.selected.as_ref())
+            .and_then(|(m, sel)| m.clamp_trim(sel, edge, at + self.drag_offset));
+        if let Some(cut) = cut {
+            if self.drag_cut != Some((edge, cut)) {
+                self.drag_cut = Some((edge, cut));
+                self.seek(cut);
+                cx.notify();
+            }
+        }
+    }
+
+    /// Ends the drag. A moved handle becomes one trim, or goes back when `keep` is false.
+    fn release_timeline(&mut self, keep: bool, cx: &mut Context<Self>) {
+        self.drag = TimelineDrag::None;
+        if let Some((edge, at)) = self.drag_cut.take() {
+            if keep {
+                self.trim_selected(edge, at, cx);
+            } else if let Some((s, e)) = self.selected_range() {
+                self.seek(if edge == Edge::Start { s } else { e });
+            }
+        }
+        cx.notify();
+    }
+
+    fn cut_at_playhead(&mut self, edge: Edge, cx: &mut Context<Self>) {
+        if let Some(at) = self.player.as_ref().map(|p| p.current_time()) {
+            self.trim_selected(edge, at, cx);
+        }
+    }
+
+    fn preview_cut(&self, edge: Edge) {
+        let (Some((s, e)), Some(p)) = (self.selected_range(), &self.player) else {
+            return;
+        };
+        match edge {
+            Edge::Start => p.play_range((s - 1.5).max(0.0), s + 3.5),
+            Edge::End => p.play_range((e - 3.5).max(0.0), e + 1.5),
+        }
+    }
+
     fn on_key_down(&mut self, ev: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         if self.prompt.is_some() {
             return;
         }
         let ks = &ev.keystroke;
-        let cmd = ks.modifiers.platform || ks.modifiers.control;
         let shift = ks.modifiers.shift;
 
-        match ks.key.as_str() {
-            "o" if cmd => self.open_file_dialog(cx),
-            "z" if cmd && shift => {
-                if let Some(m) = &mut self.model {
-                    if m.redo() {
-                        self.save_now();
-                        self.refresh_edge_frames();
-                        cx.notify();
-                    }
-                }
+        if self.drag != TimelineDrag::None {
+            if ks.key == "escape" {
+                self.release_timeline(false, cx);
             }
-            "z" if cmd => {
-                if let Some(m) = &mut self.model {
-                    if m.undo() {
-                        self.save_now();
-                        self.refresh_edge_frames();
-                        cx.notify();
-                    }
-                }
+            return;
+        }
+        if self.scan_shared.is_some() && ks.key == "escape" {
+            self.cancel_scan(cx);
+            return;
+        }
+        if self.on_welcome() && self.on_welcome_key(ev, cx) {
+            return;
+        }
+        if ks.modifiers.platform || ks.modifiers.control || ks.modifiers.alt {
+            return;
+        }
+        // A held key repeats. These act once per press.
+        let once = ["enter", "space", "n", "m", "t", "q", "w"];
+        if ev.is_held && once.contains(&ks.key.as_str()) {
+            return;
+        }
+        if ks.key == "t" {
+            self.set_theme(self.theme_mode.toggled(), cx);
+            return;
+        }
+        if self.export_open {
+            if ks.key == "escape" {
+                self.close_export_sheet(cx);
             }
-            "escape" if self.export_open => {
-                self.export_open = false;
+            return;
+        }
+        if self.model.is_none() {
+            return;
+        }
+        if self.confirm_rescan && matches!(ks.key.as_str(), "escape" | "enter") {
+            // Enter normally approves, and must not while a question is open.
+            if ks.key == "escape" {
+                self.confirm_rescan = false;
                 cx.notify();
             }
-            "space" if !self.export_open => {
-                if let Some(p) = &self.player {
-                    p.toggle_play();
-                    cx.notify();
-                }
-            }
-            "left" if !self.export_open => {
-                if let Some(p) = &self.player {
-                    let step = if shift { 15.0 } else { 5.0 };
-                    p.seek(p.current_time() - step);
-                }
-            }
-            "right" if !self.export_open => {
-                if let Some(p) = &self.player {
-                    let step = if shift { 15.0 } else { 5.0 };
-                    p.seek(p.current_time() + step);
-                }
-            }
-            "," if !self.export_open => {
-                if let (Some(p), Some(m)) = (&self.player, &self.model) {
-                    p.seek(p.current_time() - m.project.media.frame_step());
-                }
-            }
-            "." if !self.export_open => {
-                if let (Some(p), Some(m)) = (&self.player, &self.model) {
-                    p.seek(p.current_time() + m.project.media.frame_step());
-                }
-            }
-            "i" if !self.export_open => {
-                if let Some(p) = &self.player {
-                    let t = p.current_time();
-                    self.trim_selected(Edge::Start, t, cx);
-                }
-            }
-            "o" if !self.export_open => {
-                if let Some(p) = &self.player {
-                    let t = p.current_time();
-                    self.trim_selected(Edge::End, t, cx);
-                }
-            }
-            "[" if !self.export_open => {
-                let d = if shift { -5.0 } else { -0.5 };
-                self.nudge_selected(Edge::Start, d, cx);
-            }
-            "]" if !self.export_open => {
-                let d = if shift { 5.0 } else { 0.5 };
-                self.nudge_selected(Edge::Start, d, cx);
-            }
-            "q" if !self.export_open => {
-                if let (Some((s, _)), Some(p)) = (self.selected_range(), &self.player) {
-                    p.play_range((s - 1.5).max(0.0), s + 3.5);
-                }
-            }
-            "w" if !self.export_open => {
-                if let (Some((_, e)), Some(p)) = (self.selected_range(), &self.player) {
-                    p.play_range((e - 3.5).max(0.0), e + 1.5);
-                }
-            }
-            "m" if !self.export_open => {
-                if let Some(p) = &self.player {
-                    p.toggle_mute();
-                    cx.notify();
-                }
-            }
-            "enter" if !self.export_open => {
-                self.approve_and_next(cx);
-            }
-            "n" if !self.export_open => {
-                self.jump_next_to_check(cx);
-            }
+            return;
+        }
+
+        match ks.key.as_str() {
+            "space" => self.toggle_play(cx),
+            "left" => self.seek_by(if shift { -15.0 } else { -5.0 }),
+            "right" => self.seek_by(if shift { 15.0 } else { 5.0 }),
+            "," => self.seek_frames(-1.0),
+            "." => self.seek_frames(1.0),
+            "i" => self.cut_at_playhead(Edge::Start, cx),
+            "o" => self.cut_at_playhead(Edge::End, cx),
+            // Shift+[ arrives as `{` on some layouts and platforms.
+            "[" if !shift => self.nudge_selected(Edge::Start, -0.5, cx),
+            "]" if !shift => self.nudge_selected(Edge::Start, 0.5, cx),
+            "[" | "{" => self.nudge_selected(Edge::Start, -5.0, cx),
+            "]" | "}" => self.nudge_selected(Edge::Start, 5.0, cx),
+            "q" => self.preview_cut(Edge::Start),
+            "w" => self.preview_cut(Edge::End),
+            "m" => self.toggle_mute(cx),
+            "enter" => self.approve_and_next(cx),
+            "n" => self.jump_next_to_check(cx),
             _ => {}
         }
     }
 
-    fn render_welcome(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let ff_badge = match &self.ff {
-            Ok(f) => format!("FFmpeg · {}", self.hw_encoder_label(&f.version)),
-            Err(e) => format!("FFmpeg missing: {e}"),
-        };
-        let ff_ok = self.ff.is_ok();
-
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .p_8()
-            .gap_6()
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_2xl()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(theme::TEXT_PRIMARY))
-                            .child("Smash VOD Splitter"),
-                    )
-                    .child(
-                        div()
-                            .mt_1()
-                            .px_3()
-                            .py_1()
-                            .rounded_full()
-                            .bg(rgb(if ff_ok { theme::OK_BG } else { theme::DANGER_BG }))
-                            .text_xs()
-                            .text_color(rgb(if ff_ok { theme::OK } else { theme::DANGER }))
-                            .child(ff_badge),
-                    ),
-            )
-            .child(
-                div()
-                    .id("welcome-drop-zone")
-                    .w(px(520.0))
-                    .h(px(176.0))
-                    .rounded_xl()
-                    .bg(rgb(theme::BG_PANEL))
-                    .border_2()
-                    .border_dashed()
-                    .border_color(rgb(theme::BORDER_STRONG))
-                    .hover(|s| s.border_color(rgb(theme::ACCENT)).bg(rgb(theme::BG_SURFACE)))
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .gap_3()
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| this.open_file_dialog(cx)))
-                    .child(
-                        div()
-                            .text_base()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(theme::TEXT_PRIMARY))
-                            .child("Drop VOD or click to open"),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(theme::TEXT_MUTED))
-                            .child("MP4 · MKV · MOV · TS · WebM"),
-                    )
-                    .child(
-                        div()
-                            .mt_1()
-                            .px_4()
-                            .py_2()
-                            .rounded_md()
-                            .bg(rgb(theme::ACCENT))
-                            .text_sm()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(0xFFFFFF))
-                            .child("Open Video…"),
-                    ),
-            )
-            .when_some(self.status_msg.clone(), |this, msg| {
-                this.child(
-                    div()
-                        .px_4()
-                        .py_2()
-                        .rounded_md()
-                        .bg(rgb(theme::DANGER_BG))
-                        .text_sm()
-                        .text_color(rgb(theme::DANGER))
-                        .child(msg),
-                )
-            })
-            .when(!self.recents.is_empty(), |this| {
-                this.child(
-                    div()
-                        .w(px(560.0))
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(theme::TEXT_MUTED))
-                                .child("RECENT TOURNAMENTS"),
-                        )
-                        .children(self.recents.iter().take(5).enumerate().map(|(i, r)| {
-                            let path = r.path.clone();
-                            let meta = format!(
-                                "{} · {} sets · {} games",
-                                format_hms(r.duration),
-                                r.set_count,
-                                r.game_count
-                            );
-                            div()
-                                .id(("recent", i))
-                                .w_full()
-                                .px_4()
-                                .py_2()
-                                .rounded_lg()
-                                .bg(rgb(theme::BG_PANEL))
-                                .border_1()
-                                .border_color(rgb(theme::BORDER))
-                                .hover(|s| s.bg(rgb(theme::BG_SURFACE)))
-                                .cursor_pointer()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.open_video(path.clone(), false, cx);
-                                }))
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(rgb(theme::TEXT_PRIMARY))
-                                        .child(r.name.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(rgb(theme::TEXT_SECONDARY))
-                                        .child(meta),
-                                )
-                        })),
-                )
-            })
-    }
-
-    fn hw_encoder_label(&self, _ver: &str) -> String {
-        match self.hw_encoder.as_str() {
-            "h264_videotoolbox" => "Apple VideoToolbox".into(),
-            "h264_nvenc" => "NVIDIA NVENC".into(),
-            "h264_qsv" => "Intel QuickSync".into(),
-            "h264_amf" => "AMD AMF".into(),
-            other => other.into(),
-        }
-    }
-
-    fn render_scanning(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let fname = self
-            .scanning_path
-            .as_ref()
-            .and_then(|p| p.file_name())
-            .and_then(|s| s.to_str())
-            .unwrap_or("video")
-            .to_string();
-        let prog = self.scan_progress.clone().unwrap_or(ScanProgress {
-            phase: "Starting scan…".into(),
-            overall: 0.0,
-            phase_progress: 0.0,
-            scanned_to: 0.0,
-            speed: 0.0,
-            eta_seconds: None,
-            elapsed_seconds: 0.0,
-        });
-        let pct = (prog.overall * 100.0).clamp(0.0, 100.0);
-        let stats = if prog.speed > 1.0 {
-            let eta = prog
-                .eta_seconds
-                .map(|e| format!(" · ~{:.0}s left", e))
-                .unwrap_or_default();
-            format!(
-                "{:.0}% · {:.0}x realtime · {:.1}s elapsed{eta}",
-                pct, prog.speed, prog.elapsed_seconds
-            )
-        } else {
-            format!("{:.0}% · {:.1}s elapsed", pct, prog.elapsed_seconds)
-        };
-
-        div()
-            .size_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(
-                div()
-                    .w(px(500.0))
-                    .p_6()
-                    .rounded_xl()
-                    .bg(rgb(theme::BG_PANEL))
-                    .border_1()
-                    .border_color(rgb(theme::BORDER))
-                    .flex()
-                    .flex_col()
-                    .gap_4()
-                    .child(
-                        div()
-                            .text_lg()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(theme::TEXT_PRIMARY))
-                            .child(format!("Scanning {fname}")),
-                    )
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(rgb(theme::ACCENT))
-                            .child(prog.phase),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .h(px(10.0))
-                            .rounded_full()
-                            .bg(rgb(theme::BG_APP))
-                            .overflow_hidden()
-                            .child(
-                                div()
-                                    .h_full()
-                                    .w(gpui::relative(prog.overall.clamp(0.02, 1.0) as f32))
-                                    .bg(rgb(theme::ACCENT))
-                                    .rounded_full(),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(theme::TEXT_SECONDARY))
-                                    .child(stats),
-                            )
-                            .child(
-                                div()
-                                    .id("cancel-scan-btn")
-                                    .px_3()
-                                    .py_1()
-                                    .rounded_md()
-                                    .bg(rgb(theme::BG_ELEVATED))
-                                    .hover(|s| s.bg(rgb(theme::BG_HOVER)))
-                                    .text_xs()
-                                    .text_color(rgb(theme::TEXT_PRIMARY))
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.cancel_scan();
-                                        cx.notify();
-                                    }))
-                                    .child("Cancel"),
-                            ),
-                    ),
-            )
-    }
-
-    fn render_editor(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let model = self.model.as_ref().unwrap();
-        let proj = &model.project;
-        let fname = proj
-            .path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("video")
-            .to_string();
-        let meta_badge = format!(
-            "{}×{} · {:.0} fps · {}",
-            proj.media.width,
-            proj.media.height,
-            proj.media.fps,
-            format_hms(proj.media.duration)
-        );
-        let to_check = proj.games.iter().filter(|g| g.needs_check()).count()
-            + proj.sets.iter().filter(|s| s.needs_check()).count();
-        let can_undo = model.can_undo();
-        let can_redo = model.can_redo();
-
-        let (playing, pos, rate, muted) = self
-            .player
-            .as_ref()
-            .map(|p| {
-                let s = p.snapshot();
-                (s.playing, s.position, s.rate, s.muted)
-            })
-            .unwrap_or((false, 0.0, 1.0, false));
-
-        let weak_seek = cx.entity().downgrade();
-        let overview = render_overview_timeline(
-            TimelineData {
-                duration: proj.media.duration,
-                playhead: pos,
-                signal: proj.signal.clone(),
-                sets: proj.sets.clone(),
-                games: proj.games.clone(),
-                selected: self.selected.clone(),
-            },
-            Rc::clone(&self.overview_bounds),
-            move |t, _w, cx| {
-                let _ = weak_seek.update(cx, |app, cx| {
-                    if let Some(p) = &app.player {
-                        p.seek(t);
-                    }
-                    // Also select the game containing `t` so the user immediately sees which set/game they clicked.
-                    let hit = app.model.as_ref().and_then(|m| {
-                        m.project
-                            .games
-                            .iter()
-                            .find(|g| t >= g.start && t <= g.end)
-                            .map(|g| Selection::Game(g.id.clone()))
-                    });
-                    if let Some(sel) = hit {
-                        if app.selected.as_ref() != Some(&sel) {
-                            app.select_item(Some(sel), false, cx);
-                            return;
-                        }
-                    }
-                    cx.notify();
-                });
-            },
-        );
-
-        let zoomed_panel = self.render_cut_panel(pos, cx);
-
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            // Top Toolbar
-            .child(
-                div()
-                    .w_full()
-                    .h(px(46.0))
-                    .px_4()
-                    .bg(rgb(theme::BG_PANEL))
-                    .border_b_1()
-                    .border_color(rgb(theme::BORDER))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_3()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(rgb(theme::TEXT_PRIMARY))
-                                    .child("Smash VOD Splitter"),
-                            )
-                            .child(div().text_xs().text_color(rgb(theme::BORDER_STRONG)).child("|"))
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .text_color(rgb(theme::TEXT_SECONDARY))
-                                    .child(fname),
-                            )
-                            .child(
-                                div()
-                                    .px_2()
-                                    .py(px(2.0))
-                                    .rounded_sm()
-                                    .bg(rgb(theme::BG_SURFACE))
-                                    .text_xs()
-                                    .text_color(rgb(theme::TEXT_MUTED))
-                                    .child(meta_badge),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(tool_btn("open-btn", "Open…").on_click(
-                                cx.listener(|this, _, _, cx| this.open_file_dialog(cx)),
-                            ))
-                            .child(tool_btn("rescan-btn", "Rescan").on_click(cx.listener(
-                                |this, _, _, cx| {
-                                    if let Some(m) = &this.model {
-                                        let p = m.project.path.clone();
-                                        this.open_video(p, true, cx);
-                                    }
-                                },
-                            )))
-                            .child(
-                                tool_btn(
-                                    "startgg-btn",
-                                    if self.startgg_task.is_some() {
-                                        "Syncing…"
-                                    } else {
-                                        "Start.gg…"
-                                    },
-                                )
-                                .on_click(cx.listener(|this, _, w, cx| {
-                                    if this.startgg_task.is_none() {
-                                        this.open_startgg_prompt(w, cx);
-                                    }
-                                })),
-                            )
-                            .child(
-                                tool_btn("undo-btn", "Undo")
-                                    .when(!can_undo, |s| s.opacity(0.4))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        if let Some(m) = &mut this.model {
-                                            if m.undo() {
-                                                this.save_now();
-                                                this.refresh_edge_frames();
-                                                cx.notify();
-                                            }
-                                        }
-                                    })),
-                            )
-                            .child(
-                                tool_btn("redo-btn", "Redo")
-                                    .when(!can_redo, |s| s.opacity(0.4))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        if let Some(m) = &mut this.model {
-                                            if m.redo() {
-                                                this.save_now();
-                                                this.refresh_edge_frames();
-                                                cx.notify();
-                                            }
-                                        }
-                                    })),
-                            )
-                            .child(
-                                div()
-                                    .id("next-check-btn")
-                                    .px_3()
-                                    .py_1()
-                                    .rounded_md()
-                                    .bg(rgb(if to_check > 0 {
-                                        theme::WARN_BG
-                                    } else {
-                                        theme::OK_BG
-                                    }))
-                                    .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(rgb(if to_check > 0 {
-                                        theme::WARN
-                                    } else {
-                                        theme::OK
-                                    }))
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.jump_next_to_check(cx);
-                                    }))
-                                    .child(if to_check > 0 {
-                                        format!("{to_check} to check (N)")
-                                    } else {
-                                        "All checked ✓".to_string()
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .id("open-export-btn")
-                                    .px_4()
-                                    .py_1()
-                                    .rounded_md()
-                                    .bg(rgb(theme::ACCENT))
-                                    .hover(|s| s.bg(rgb(theme::ACCENT_HOVER)))
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(0xFFFFFF))
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.export_open = true;
-                                        this.export_error = None;
-                                        cx.notify();
-                                    }))
-                                    .child("Export…"),
-                            ),
-                    ),
-            )
-            // Main Body: Left Video + Timelines, Right Sets/Games List
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .flex()
-                    .flex_row()
-                    // Left column
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .h_full()
-                            .p_3()
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            // GPU Video Viewport
-                            .child(
-                                div()
-                                    .id("video-viewport")
-                                    .flex_1()
-                                    .min_h(px(240.0))
-                                    .w_full()
-                                    .rounded_lg()
-                                    .bg(rgb(0x050608))
-                                    .border_1()
-                                    .border_color(rgb(theme::BORDER))
-                                    .overflow_hidden()
-                                    .relative()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        if let Some(p) = &this.player {
-                                            p.toggle_play();
-                                            cx.notify();
-                                        }
-                                    }))
-                                    .when_some(self.textures.video_frame(), |this, frame_img| {
-                                        this.child(
-                                            img(frame_img)
-                                                .size_full()
-                                                .object_fit(ObjectFit::Contain),
-                                        )
-                                    })
-                                    .when(self.textures.video_frame().is_none(), |this| {
-                                        this.child(
-                                            div()
-                                                .text_sm()
-                                                .text_color(rgb(theme::TEXT_MUTED))
-                                                .child("Loading frame…"),
-                                        )
-                                    })
-                                    .child(
-                                        div()
-                                            .absolute()
-                                            .top_2()
-                                            .left_2()
-                                            .px_2()
-                                            .py(px(3.0))
-                                            .rounded_md()
-                                            .bg(theme::hsla_from_rgb(0x000000, 0.72))
-                                            .text_xs()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(rgb(theme::TEXT_PRIMARY))
-                                            .child(self.active_selection_banner()),
-                                    )
-                                    .child(
-                                        div()
-                                            .absolute()
-                                            .bottom_2()
-                                            .right_2()
-                                            .px_2()
-                                            .py(px(3.0))
-                                            .rounded_md()
-                                            .bg(theme::hsla_from_rgb(0x000000, 0.72))
-                                            .text_xs()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(rgb(theme::TEXT_PRIMARY))
-                                            .child(format!(
-                                                "{} / {}",
-                                                format_timecode(pos),
-                                                format_hms(proj.media.duration)
-                                            )),
-                                    ),
-                            )
-                            // Transport Bar
-                            .child(
-                                div()
-                                    .w_full()
-                                    .px_3()
-                                    .py(px(6.0))
-                                    .rounded_lg()
-                                    .bg(rgb(theme::BG_PANEL))
-                                    .border_1()
-                                    .border_color(rgb(theme::BORDER))
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap_1()
-                                            .child(
-                                                div()
-                                                    .id("play-pause-btn")
-                                                    .px_3()
-                                                    .py_1()
-                                                    .rounded_md()
-                                                    .bg(rgb(theme::ACCENT))
-                                                    .hover(|s| s.bg(rgb(theme::ACCENT_HOVER)))
-                                                    .text_xs()
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(rgb(0xFFFFFF))
-                                                    .cursor_pointer()
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        if let Some(p) = &this.player {
-                                                            p.toggle_play();
-                                                            cx.notify();
-                                                        }
-                                                    }))
-                                                    .child(if playing { "Pause" } else { "Play" }),
-                                            )
-                                            .child(tool_btn("back-5s", "-5s").on_click(
-                                                cx.listener(|this, _, _, _| {
-                                                    if let Some(p) = &this.player {
-                                                        p.seek(p.current_time() - 5.0);
-                                                    }
-                                                }),
-                                            ))
-                                            .child(tool_btn("back-1f", "-1f").on_click(
-                                                cx.listener(|this, _, _, _| {
-                                                    if let (Some(p), Some(m)) =
-                                                        (&this.player, &this.model)
-                                                    {
-                                                        p.seek(
-                                                            p.current_time()
-                                                                - m.project.media.frame_step(),
-                                                        );
-                                                    }
-                                                }),
-                                            ))
-                                            .child(tool_btn("fwd-1f", "+1f").on_click(
-                                                cx.listener(|this, _, _, _| {
-                                                    if let (Some(p), Some(m)) =
-                                                        (&this.player, &this.model)
-                                                    {
-                                                        p.seek(
-                                                            p.current_time()
-                                                                + m.project.media.frame_step(),
-                                                        );
-                                                    }
-                                                }),
-                                            ))
-                                            .child(tool_btn("fwd-5s", "+5s").on_click(
-                                                cx.listener(|this, _, _, _| {
-                                                    if let Some(p) = &this.player {
-                                                        p.seek(p.current_time() + 5.0);
-                                                    }
-                                                }),
-                                            ))
-                                            .child(
-                                                tool_btn(
-                                                    "mute-btn",
-                                                    if muted { "Muted" } else { "Audio" },
-                                                )
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    if let Some(p) = &this.player {
-                                                        p.toggle_mute();
-                                                        cx.notify();
-                                                    }
-                                                })),
-                                            )
-                                            .children([0.5f64, 1.0, 1.5, 2.0].into_iter().map(
-                                                |r| {
-                                                    let active = (rate - r).abs() < 0.05;
-                                                    div()
-                                                        .id(SharedString::from(format!(
-                                                            "rate-{r}"
-                                                        )))
-                                                        .px_2()
-                                                        .py_1()
-                                                        .rounded_md()
-                                                        .bg(rgb(if active {
-                                                            theme::ACCENT_BG
-                                                        } else {
-                                                            theme::BG_SURFACE
-                                                        }))
-                                                        .text_xs()
-                                                        .text_color(rgb(if active {
-                                                            theme::ACCENT
-                                                        } else {
-                                                            theme::TEXT_SECONDARY
-                                                        }))
-                                                        .cursor_pointer()
-                                                        .on_click(cx.listener(
-                                                            move |this, _, _, cx| {
-                                                                if let Some(p) = &this.player {
-                                                                    p.set_rate(r);
-                                                                    cx.notify();
-                                                                }
-                                                            },
-                                                        ))
-                                                        .child(format!("{r}x"))
-                                                },
-                                            )),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap_1()
-                                            .child(tool_btn("set-in", "Set Start (I)").on_click(
-                                                cx.listener(|this, _, _, cx| {
-                                                    if let Some(p) = &this.player {
-                                                        let t = p.current_time();
-                                                        this.trim_selected(Edge::Start, t, cx);
-                                                    }
-                                                }),
-                                            ))
-                                            .child(tool_btn("set-out", "Set End (O)").on_click(
-                                                cx.listener(|this, _, _, cx| {
-                                                    if let Some(p) = &this.player {
-                                                        let t = p.current_time();
-                                                        this.trim_selected(Edge::End, t, cx);
-                                                    }
-                                                }),
-                                            ))
-                                            .child(tool_btn("prev-in", "Preview In (Q)").on_click(
-                                                cx.listener(|this, _, _, _| {
-                                                    if let (Some((s, _)), Some(p)) =
-                                                        (this.selected_range(), &this.player)
-                                                    {
-                                                        p.play_range((s - 1.5).max(0.0), s + 3.5);
-                                                    }
-                                                }),
-                                            ))
-                                            .child(
-                                                tool_btn("prev-out", "Preview Out (W)").on_click(
-                                                    cx.listener(|this, _, _, _| {
-                                                        if let (Some((_, e)), Some(p)) =
-                                                            (this.selected_range(), &this.player)
-                                                        {
-                                                            p.play_range(
-                                                                (e - 3.5).max(0.0),
-                                                                e + 1.5,
-                                                            );
-                                                        }
-                                                    }),
-                                                ),
-                                            ),
-                                    ),
-                            )
-                            // Whole-VOD overview strip
-                            .child(overview)
-                            // Zoomed timeline + clickable edge filmstrips
-                            .child(zoomed_panel),
-                    )
-                    // Right sidebar: Sets & Games hierarchy
-                    .child(self.render_sidebar(cx)),
-            )
-            // Status footer bar
-            .when_some(self.status_msg.clone(), |this, msg| {
-                this.child(
-                    div()
-                        .w_full()
-                        .px_4()
-                        .py(px(4.0))
-                        .bg(rgb(theme::BG_PANEL))
-                        .border_t_1()
-                        .border_color(rgb(theme::BORDER))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(rgb(theme::TEXT_SECONDARY))
-                                .child(msg),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(rgb(theme::TEXT_MUTED))
-                                .child("Space Play · ,/. ±1f · I/O Cut · Q/W Preview · Enter Approve & Next"),
-                        ),
-                )
-            })
-    }
-
-    fn render_cut_panel(&self, playhead: f64, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let Some(m) = &self.model else {
-            return div().into_any_element();
-        };
-        let Some((start, end)) = self.selected_range() else {
-            return div().into_any_element();
-        };
-
-        let dur = m.project.media.duration;
-        let win_start = (start - 30.0).max(0.0);
-        let win_end = (end + 30.0).min(dur).max(win_start + 5.0);
-        let weak_seek = cx.entity().downgrade();
-        let zoom_bar = render_zoomed_timeline(
-            win_start,
-            win_end,
-            start,
-            end,
-            playhead,
-            Rc::clone(&self.zoom_bounds),
-            move |t, _w, cx| {
-                let _ = weak_seek.update(cx, |app, cx| {
-                    if let Some(p) = &app.player {
-                        p.seek(t);
-                    }
-                    // Also select the game containing `t` so the user immediately sees which set/game they clicked.
-                    let hit = app.model.as_ref().and_then(|m| {
-                        m.project
-                            .games
-                            .iter()
-                            .find(|g| t >= g.start && t <= g.end)
-                            .map(|g| Selection::Game(g.id.clone()))
-                    });
-                    if let Some(sel) = hit {
-                        if app.selected.as_ref() != Some(&sel) {
-                            app.select_item(Some(sel), false, cx);
-                            return;
-                        }
-                    }
-                    cx.notify();
-                });
-            },
-        );
-
-        let spacing_choices: &[(&str, f64)] = &[
-            ("1f", 0.0),
-            ("0.5s", 0.5),
-            ("2s", 2.0),
-            ("10s", 10.0),
-        ];
-
-        let build_strip = |label: &'static str, edge: Edge, offset: usize, accent_hex: u32| {
-            let cur_t = match edge {
-                Edge::Start => start,
-                Edge::End => end,
-            };
-            div()
-                .flex_1()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(accent_hex))
-                                .child(format!("{label}: {}", format_timecode(cur_t))),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_1()
-                                .children([("-1s", -1.0), ("-0.2s", -0.2), ("+0.2s", 0.2), ("+1s", 1.0)].into_iter().map(
-                                    |(txt, d)| {
-                                        div()
-                                            .id(SharedString::from(format!("nudge-{label}-{txt}")))
-                                            .px(px(6.0))
-                                            .py(px(2.0))
-                                            .rounded_sm()
-                                            .bg(rgb(theme::BG_SURFACE))
-                                            .hover(|s| s.bg(rgb(theme::BG_HOVER)))
-                                            .text_xs()
-                                            .text_color(rgb(theme::TEXT_SECONDARY))
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.nudge_selected(edge, d, cx);
-                                            }))
-                                            .child(txt)
-                                    },
-                                )),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .gap_1()
-                        .children((0..3).map(|k| {
-                            let idx = offset + k;
-                            let t = self.edge_times.get(idx).copied().unwrap_or(cur_t);
-                            let is_center = k == 1;
-                            let frame_opt = self.textures.edge_frame(idx);
-                            div()
-                                .id(SharedString::from(format!("edge-{label}-{k}")))
-                                .flex_1()
-                                .h(px(68.0))
-                                .rounded_md()
-                                .bg(rgb(theme::BG_APP))
-                                .border_2()
-                                .border_color(rgb(if is_center {
-                                    accent_hex
-                                } else {
-                                    theme::BORDER
-                                }))
-                                .hover(|s| s.border_color(rgb(0xFFFFFF)))
-                                .overflow_hidden()
-                                .relative()
-                                .cursor_pointer()
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.trim_selected(edge, t, cx);
-                                }))
-                                .when_some(frame_opt, |this, fi| {
-                                    this.child(img(fi).size_full().object_fit(ObjectFit::Cover))
-                                })
-                                .child(
-                                    div()
-                                        .absolute()
-                                        .bottom_0()
-                                        .left_0()
-                                        .right_0()
-                                        .px_1()
-                                        .bg(theme::hsla_from_rgb(0x000000, 0.68))
-                                        .text_xs()
-                                        .text_color(rgb(theme::TEXT_PRIMARY))
-                                        .child(format_timecode(t)),
-                                )
-                        })),
-                )
-        };
-
-        div()
-            .w_full()
-            .p_3()
-            .rounded_lg()
-            .bg(rgb(theme::BG_PANEL))
-            .border_1()
-            .border_color(rgb(theme::BORDER))
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(theme::TEXT_SECONDARY))
-                            .child(format!("CUTS · {}", format_hms(end - start))),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(theme::TEXT_MUTED))
-                                    .child("Step:"),
-                            )
-                            .children(spacing_choices.iter().map(|&(lbl, val)| {
-                                let active = (self.edge_spacing_s - val).abs() < 0.01;
-                                div()
-                                    .id(SharedString::from(format!("step-{lbl}")))
-                                    .px_2()
-                                    .py(px(2.0))
-                                    .rounded_sm()
-                                    .bg(rgb(if active {
-                                        theme::ACCENT_BG
-                                    } else {
-                                        theme::BG_SURFACE
-                                    }))
-                                    .text_xs()
-                                    .text_color(rgb(if active {
-                                        theme::ACCENT
-                                    } else {
-                                        theme::TEXT_SECONDARY
-                                    }))
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.edge_spacing_s = val;
-                                        this.refresh_edge_frames();
-                                        cx.notify();
-                                    }))
-                                    .child(lbl)
-                            })),
-                    ),
-            )
-            .child(zoom_bar)
-            .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_row()
-                    .gap_3()
-                    .child(build_strip("Start", Edge::Start, 0, theme::OK))
-                    .child(build_strip("End", Edge::End, 3, theme::WARN)),
-            )
-            .into_any_element()
-    }
-
-    fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let model = self.model.as_ref().unwrap();
-        let proj = &model.project;
-
-        let mut rows: Vec<gpui::AnyElement> = Vec::new();
-        for (set_idx, s) in proj.sets.iter().enumerate() {
-            let sid = s.id.clone();
-            let set_sel = matches!(&self.selected, Some(Selection::Set(id)) if id == &s.id);
-            let set_title = if s.label.is_empty() {
-                format!("Set {}", set_idx + 1)
-            } else {
-                s.label.clone()
-            };
-            let set_games: Vec<_> = proj
-                .games
-                .iter()
-                .filter(|g| g.set_id.as_deref() == Some(s.id.as_str()))
-                .collect();
-            let set_hex = theme::SET_PALETTE[set_idx % theme::SET_PALETTE.len()];
-            let can_join_next = set_idx + 1 < proj.sets.len();
-
-            let sid_click = sid.clone();
-            let sid_rename = sid.clone();
-            let sid_join = sid.clone();
-            let sid_inc = sid.clone();
-            let sid_chk = sid.clone();
-
-            let mut game_rows = Vec::with_capacity(set_games.len());
-            for (g_idx, g) in set_games.iter().enumerate() {
-                game_rows.push(self.render_game_row(g, g_idx + 1, g_idx > 0, cx));
+    /// Welcome-screen keys. A focused URL field takes every key, so typing never hits a shortcut.
+    /// `false` when the key was not used.
+    fn on_welcome_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
+        let ks = &ev.keystroke;
+        if ks.key == "enter" {
+            if !ev.is_held {
+                self.start_onboarding(cx);
             }
-            let set_card = div()
-                .id(SharedString::from(format!("set-card-{sid}")))
-                .w_full()
-                .flex_shrink_0()
-                .rounded_lg()
-                .bg(rgb(if set_sel {
-                    theme::BG_ELEVATED
-                } else {
-                    theme::BG_SURFACE
-                }))
-                .border_1()
-                .border_color(rgb(if set_sel {
-                    theme::ACCENT
-                } else if s.needs_check() {
-                    theme::WARN
-                } else {
-                    theme::BORDER
-                }))
-                .when(!s.included, |d| d.opacity(0.45))
-                .overflow_hidden()
-                .flex()
-                .flex_col()
-                // Set header row
-                .child(
-                    div()
-                        .id(SharedString::from(format!("set-hdr-{sid}")))
-                        .px_3()
-                        .py_2()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .border_l_4()
-                        .border_color(rgb(set_hex))
-                        .cursor_pointer()
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.select_item(Some(Selection::Set(sid_click.clone())), true, cx);
-                        }))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(theme::TEXT_PRIMARY))
-                                        .child(set_title),
-                                )
-                                .child(status_pill(s.included, s.checked, s.needs_check())),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .text_xs()
-                                .text_color(rgb(theme::TEXT_MUTED))
-                                .child(format!(
-                                    "{} → {} ({})",
-                                    format_hms(s.start),
-                                    format_hms(s.end),
-                                    format_hms(s.end - s.start)
-                                ))
-                                .child(format!("{} game(s)", set_games.len())),
-                        )
-                        .children(s.flags.iter().map(|fl| {
-                            div()
-                                .mt(px(2.0))
-                                .px_2()
-                                .py(px(2.0))
-                                .rounded_sm()
-                                .bg(rgb(theme::WARN_BG))
-                                .text_xs()
-                                .text_color(rgb(theme::WARN))
-                                .child(fl.message.clone())
-                        }))
-                        .when(set_sel, |this| {
-                            this.child(
-                                div()
-                                    .pt_1()
-                                    .flex()
-                                    .flex_wrap()
-                                    .gap_1()
-                                    .child(mini_btn(format!("ren-{sid}"), "Rename").on_click(
-                                        cx.listener(move |this, _, w, cx| {
-                                            this.open_rename_prompt(
-                                                Selection::Set(sid_rename.clone()),
-                                                w,
-                                                cx,
-                                            );
-                                        }),
-                                    ))
-                                    .when(can_join_next, |d| {
-                                        d.child(
-                                            mini_btn(format!("join-{sid}"), "Join Next").on_click(
-                                                cx.listener(move |this, _, _, cx| {
-                                                    if let Some(m) = &mut this.model {
-                                                        if m.join_set_with_next(&sid_join) {
-                                                            this.save_now();
-                                                            this.refresh_edge_frames();
-                                                            cx.notify();
-                                                        }
-                                                    }
-                                                }),
-                                            ),
-                                        )
-                                    })
-                                    .child(
-                                        mini_btn(
-                                            format!("inc-{sid}"),
-                                            if s.included { "Leave Out" } else { "Include" },
-                                        )
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            if let Some(m) = &mut this.model {
-                                                m.toggle_set_included(&sid_inc);
-                                                this.save_now();
-                                                cx.notify();
-                                            }
-                                        })),
-                                    )
-                                    .child(mini_btn(format!("chk-{sid}"), "Approve ✓").on_click(
-                                        cx.listener(move |this, _, _, cx| {
-                                            if let Some(m) = &mut this.model {
-                                                m.set_set_checked(&sid_chk, true);
-                                                this.save_now();
-                                                cx.notify();
-                                            }
-                                        }),
-                                    )),
-                            )
-                        }),
-                )
-                // Nested Game rows
-                .children(game_rows);
-
-            rows.push(set_card.into_any_element());
+            return true;
         }
-
-        // Unassigned games
-        let loose: Vec<_> = proj.games.iter().filter(|g| g.set_id.is_none()).collect();
-        if !loose.is_empty() {
-            let mut loose_rows = Vec::with_capacity(loose.len());
-            for (i, g) in loose.iter().enumerate() {
-                loose_rows.push(self.render_game_row(g, i + 1, false, cx));
-            }
-            let loose_card = div()
-                .w_full()
-                .flex_shrink_0()
-                .rounded_lg()
-                .bg(rgb(theme::BG_SURFACE))
-                .border_1()
-                .border_color(rgb(theme::BORDER))
-                .flex()
-                .flex_col()
-                .child(
-                    div()
-                        .px_3()
-                        .py_2()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(theme::TEXT_MUTED))
-                        .child("OTHER GAMES"),
-                )
-                .children(loose_rows);
-            rows.push(loose_card.into_any_element());
+        if !self.onboarding_url_focused {
+            return false;
         }
-
-        div()
-            .w(px(380.0))
-            .h_full()
-            .bg(rgb(theme::BG_PANEL))
-            .border_l_1()
-            .border_color(rgb(theme::BORDER))
-            .flex()
-            .flex_col()
-            .child(
-                div()
-                    .px_3()
-                    .py_2()
-                    .border_b_1()
-                    .border_color(rgb(theme::BORDER))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(theme::TEXT_SECONDARY))
-                            .child(format!(
-                                "{} SETS · {} GAMES",
-                                proj.sets.len(),
-                                proj.games.len()
-                            )),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .child(mini_btn("paste-names", "Paste Names").on_click(
-                                cx.listener(|this, _, w, cx| this.open_paste_sets_prompt(w, cx)),
-                            ))
-                            .child(mini_btn("add-game", "+ Game").on_click(cx.listener(
-                                |this, _, _, cx| {
-                                    let t = this
-                                        .player
-                                        .as_ref()
-                                        .map(|p| p.current_time())
-                                        .unwrap_or(0.0);
-                                    if let Some(m) = &mut this.model {
-                                        let id = m.add_game(t, t + 120.0);
-                                        this.save_now();
-                                        this.select_item(Some(Selection::Game(id)), false, cx);
-                                    }
-                                },
-                            ))),
-                    ),
-            )
-            .when(!proj.warnings.is_empty(), |this| {
-                this.child(
-                    div()
-                        .mx_3()
-                        .mt_2()
-                        .p_2()
-                        .rounded_md()
-                        .bg(rgb(theme::WARN_BG))
-                        .text_xs()
-                        .text_color(rgb(theme::WARN))
-                        .child(proj.warnings.join(" ")),
-                )
-            })
-            .child(
-                div()
-                    .id("sidebar-scroll")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .child(
-                        div()
-                            .w_full()
-                            .p_3()
-                            .flex()
-                            .flex_col()
-                            .gap_3()
-                            .children(rows),
-                    ),
-            )
-    }
-
-    fn render_game_row(
-        &self,
-        g: &vod_core::types::Game,
-        num: usize,
-        can_break_set: bool,
-        cx: &mut Context<Self>,
-    ) -> gpui::AnyElement {
-        let gid = g.id.clone();
-        let is_sel = matches!(&self.selected, Some(Selection::Game(id)) if id == &g.id);
-        let title = if g.label.is_empty() {
-            format!("Game {num}")
+        if ks.key == "escape" {
+            self.blur_url_field(cx);
         } else {
-            format!("Game {num} · {}", g.label)
-        };
-        let thumb = self.textures.get_thumb(&g.id);
-
-        let gid_sel = gid.clone();
-        let gid_ren = gid.clone();
-        let gid_split = gid.clone();
-        let gid_merge = gid.clone();
-        let gid_brk = gid.clone();
-        let gid_rec_brk = gid.clone();
-        let gid_inc = gid.clone();
-        let gid_chk = gid.clone();
-        let rec_split = g.recommended_split.clone();
-
-        div()
-            .id(SharedString::from(format!("game-row-{gid}")))
-            .w_full()
-            .flex_shrink_0()
-            .px_3()
-            .py_2()
-            .border_t_1()
-            .border_color(rgb(theme::BORDER))
-            .bg(rgb(if is_sel {
-                theme::ACCENT_BG
-            } else {
-                theme::BG_SURFACE
-            }))
-            .hover(|s| {
-                s.bg(rgb(if is_sel {
-                    theme::ACCENT_BG
-                } else {
-                    theme::BG_ELEVATED
-                }))
-            })
-            .when(!g.included, |d| d.opacity(0.45))
-            .flex()
-            .flex_col()
-            .gap_1()
-            .cursor_pointer()
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.select_item(Some(Selection::Game(gid_sel.clone())), true, cx);
-            }))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .w(px(68.0))
-                            .h(px(38.0))
-                            .rounded_sm()
-                            .bg(rgb(theme::BG_APP))
-                            .overflow_hidden()
-                            .flex_shrink_0()
-                            .when_some(thumb, |d, img_arc| {
-                                d.child(img(img_arc).size_full().object_fit(ObjectFit::Cover))
-                            }),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(rgb(theme::TEXT_PRIMARY))
-                                            .child(title),
-                                    )
-                                    .child(status_pill(g.included, g.checked, g.needs_check())),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(theme::TEXT_MUTED))
-                                    .child(format!(
-                                        "{} → {} ({})",
-                                        format_hms(g.start),
-                                        format_hms(g.end),
-                                        format_hms(g.end - g.start)
-                                    )),
-                            )
-                            .when_some(g.ocr_players.clone(), |d, ocr_txt| {
-                                d.child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(rgb(theme::TEXT_SECONDARY))
-                                        .child(ocr_txt),
-                                )
-                            }),
-                    ),
-            )
-            .when_some(rec_split, |this, reason| {
-                this.child(
-                    div()
-                        .mt(px(2.0))
-                        .px_2()
-                        .py(px(3.0))
-                        .rounded_sm()
-                        .bg(rgb(theme::WARN_BG))
-                        .border_1()
-                        .border_color(rgb(theme::WARN))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(theme::WARN))
-                                .child(format!("Suggested split · {reason}")),
-                        )
-                        .child(
-                            div()
-                                .id(SharedString::from(format!("rec-split-{gid_rec_brk}")))
-                                .px_2()
-                                .py(px(1.0))
-                                .rounded_sm()
-                                .bg(rgb(theme::WARN))
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(0x111111))
-                                .cursor_pointer()
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    if let Some(m) = &mut this.model {
-                                        if m.break_set_at(&gid_rec_brk).is_some() {
-                                            this.save_now();
-                                            cx.notify();
-                                        }
-                                    }
-                                }))
-                                .child("Split Set"),
-                        ),
-                )
-            })
-            .when(is_sel && !g.flags.is_empty(), |this| {
-                this.children(g.flags.iter().map(|fl| {
-                    div()
-                        .px_2()
-                        .py(px(2.0))
-                        .rounded_sm()
-                        .bg(rgb(theme::WARN_BG))
-                        .text_xs()
-                        .text_color(rgb(theme::WARN))
-                        .child(fl.message.clone())
-                }))
-            })
-            .when(is_sel, |this| {
-                this.child(
-                    div()
-                        .pt_1()
-                        .flex()
-                        .flex_wrap()
-                        .gap_1()
-                        .child(mini_btn(format!("gren-{gid}"), "Rename").on_click(cx.listener(
-                            move |this, _, w, cx| {
-                                this.open_rename_prompt(Selection::Game(gid_ren.clone()), w, cx);
-                            },
-                        )))
-                        .child(mini_btn(format!("gsplit-{gid}"), "Split Here").on_click(
-                            cx.listener(move |this, _, _, cx| {
-                                let t = this
-                                    .player
-                                    .as_ref()
-                                    .map(|p| p.current_time())
-                                    .unwrap_or(0.0);
-                                if let Some(m) = &mut this.model {
-                                    if let Some(new_id) = m.split_game(&gid_split, t) {
-                                        this.save_now();
-                                        this.select_item(Some(Selection::Game(new_id)), false, cx);
-                                    } else {
-                                        this.status_msg = Some(
-                                            "Move playhead inside this game to split it.".into(),
-                                        );
-                                        cx.notify();
-                                    }
-                                }
-                            }),
-                        ))
-                        .child(mini_btn(format!("gmerge-{gid}"), "Merge Next").on_click(
-                            cx.listener(move |this, _, _, cx| {
-                                if let Some(m) = &mut this.model {
-                                    if m.merge_with_next(&gid_merge) {
-                                        this.save_now();
-                                        this.refresh_edge_frames();
-                                        cx.notify();
-                                    }
-                                }
-                            }),
-                        ))
-                        .when(can_break_set, |d| {
-                            d.child(mini_btn(format!("gbrk-{gid}"), "New Set Here").on_click(
-                                cx.listener(move |this, _, _, cx| {
-                                    if let Some(m) = &mut this.model {
-                                        if m.break_set_at(&gid_brk).is_some() {
-                                            this.save_now();
-                                            cx.notify();
-                                        }
-                                    }
-                                }),
-                            ))
-                        })
-                        .child(
-                            mini_btn(
-                                format!("ginc-{gid}"),
-                                if g.included { "Leave Out" } else { "Include" },
-                            )
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if let Some(m) = &mut this.model {
-                                    m.toggle_game_included(&gid_inc);
-                                    this.save_now();
-                                    cx.notify();
-                                }
-                            })),
-                        )
-                        .child(mini_btn(format!("gchk-{gid}"), "Approve ✓").on_click(
-                            cx.listener(move |this, _, _, cx| {
-                                if let Some(m) = &mut this.model {
-                                    m.set_game_checked(&gid_chk, true);
-                                    this.save_now();
-                                    this.jump_next_to_check(cx);
-                                }
-                            }),
-                        )),
-                )
-            })
-            .into_any_element()
+            self.onboarding_url.handle_key(ks, false, cx);
+        }
+        cx.notify();
+        true
     }
 
-    fn render_export_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let model = self.model.as_ref().unwrap();
-        let proj = &model.project;
-        let out_dir_str = proj
-            .output_dir
-            .as_ref()
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|| "Not chosen".into());
-        let mode = proj.export_mode;
-        let running = self.export_shared.is_some();
-
-        let inc_sets: Vec<_> = proj
-            .sets
-            .iter()
-            .filter(|s| s.included)
-            .map(|s| s.id.clone())
-            .collect();
-        let inc_games: Vec<_> = proj
-            .games
-            .iter()
-            .filter(|g| g.included)
-            .map(|g| g.id.clone())
-            .collect();
-        let (sel_g, sel_s) = match self.export_scope {
-            ExportScope::SetsAndGames => (inc_games.clone(), inc_sets.clone()),
-            ExportScope::SetsOnly => (vec![], inc_sets.clone()),
-            ExportScope::GamesOnly => (inc_games.clone(), vec![]),
-        };
-        let planned_est = proj
-            .output_dir
-            .as_ref()
-            .and_then(|d| plan_export(proj, &sel_g, &sel_s, d, mode).ok())
-            .map(|fs| {
-                let bytes = estimate_export_bytes(&fs, &proj.media, mode);
-                format!("{} file(s) · ~{:.2} GB estimated", fs.len(), bytes as f64 / 1e9)
-            })
-            .unwrap_or_else(|| "Nothing selected".into());
-
-        let enc_label = self.hw_encoder_label("");
-        let out_dir_reveal = proj.output_dir.clone();
-
-        div()
-            .absolute()
-            .inset_0()
-            .bg(theme::hsla_from_rgb(0x000000, 0.68))
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(
-                div()
-                    .w(px(580.0))
-                    .max_h(px(680.0))
-                    .bg(rgb(theme::BG_PANEL))
-                    .border_1()
-                    .border_color(rgb(theme::BORDER_STRONG))
-                    .rounded_xl()
-                    .p_5()
-                    .flex()
-                    .flex_col()
-                    .gap_4()
-                    .shadow_lg()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_lg()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(rgb(theme::TEXT_PRIMARY))
-                                    .child("Export"),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(theme::TEXT_MUTED))
-                                    .child("Non-destructive"),
-                            ),
-                    )
-                    // Scope selector
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(theme::TEXT_SECONDARY))
-                                    .child("WHAT TO EXPORT"),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .gap_2()
-                                    .children(
-                                        [
-                                            (ExportScope::SetsAndGames, "Sets + Games"),
-                                            (ExportScope::SetsOnly, "Full Sets Only"),
-                                            (ExportScope::GamesOnly, "Individual Games Only"),
-                                        ]
-                                        .into_iter()
-                                        .map(|(sc, lbl)| {
-                                            let active = self.export_scope == sc;
-                                            div()
-                                                .id(SharedString::from(format!("scope-{lbl}")))
-                                                .px_3()
-                                                .py_1()
-                                                .rounded_md()
-                                                .bg(rgb(if active {
-                                                    theme::ACCENT_BG
-                                                } else {
-                                                    theme::BG_SURFACE
-                                                }))
-                                                .border_1()
-                                                .border_color(rgb(if active {
-                                                    theme::ACCENT
-                                                } else {
-                                                    theme::BORDER
-                                                }))
-                                                .text_xs()
-                                                .text_color(rgb(if active {
-                                                    theme::ACCENT
-                                                } else {
-                                                    theme::TEXT_PRIMARY
-                                                }))
-                                                .cursor_pointer()
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    if this.export_shared.is_none() {
-                                                        this.export_scope = sc;
-                                                        cx.notify();
-                                                    }
-                                                }))
-                                                .child(lbl)
-                                        }),
-                                    ),
-                            ),
-                    )
-                    // Mode selector
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(theme::TEXT_SECONDARY))
-                                    .child("QUALITY & SPEED MODE"),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .id("mode-fast")
-                                            .flex_1()
-                                            .p_3()
-                                            .rounded_lg()
-                                            .bg(rgb(if mode == ExportMode::Fast {
-                                                theme::ACCENT_BG
-                                            } else {
-                                                theme::BG_SURFACE
-                                            }))
-                                            .border_1()
-                                            .border_color(rgb(if mode == ExportMode::Fast {
-                                                theme::ACCENT
-                                            } else {
-                                                theme::BORDER
-                                            }))
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                if this.export_shared.is_none() {
-                                                    if let Some(m) = &mut this.model {
-                                                        m.project.export_mode = ExportMode::Fast;
-                                                        this.save_now();
-                                                        cx.notify();
-                                                    }
-                                                }
-                                            }))
-                                            .child(
-                                                div()
-                                                    .text_sm()
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(rgb(theme::TEXT_PRIMARY))
-                                                    .child("Fast"),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(rgb(theme::TEXT_SECONDARY))
-                                                    .child("Stream copy · keyframe start"),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("mode-exact")
-                                            .flex_1()
-                                            .p_3()
-                                            .rounded_lg()
-                                            .bg(rgb(if mode == ExportMode::Exact {
-                                                theme::ACCENT_BG
-                                            } else {
-                                                theme::BG_SURFACE
-                                            }))
-                                            .border_1()
-                                            .border_color(rgb(if mode == ExportMode::Exact {
-                                                theme::ACCENT
-                                            } else {
-                                                theme::BORDER
-                                            }))
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                if this.export_shared.is_none() {
-                                                    if let Some(m) = &mut this.model {
-                                                        m.project.export_mode = ExportMode::Exact;
-                                                        this.save_now();
-                                                        cx.notify();
-                                                    }
-                                                }
-                                            }))
-                                            .child(
-                                                div()
-                                                    .text_sm()
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(rgb(theme::TEXT_PRIMARY))
-                                                    .child("Exact"),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(rgb(theme::TEXT_SECONDARY))
-                                                    .child(format!("Frame-accurate · {enc_label}")),
-                                            ),
-                                    ),
-                            ),
-                    )
-                    // Output folder
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(theme::TEXT_SECONDARY))
-                                    .child("OUTPUT FOLDER"),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .px_3()
-                                            .py_2()
-                                            .rounded_md()
-                                            .bg(rgb(theme::BG_APP))
-                                            .border_1()
-                                            .border_color(rgb(theme::BORDER))
-                                            .text_xs()
-                                            .text_color(rgb(theme::TEXT_PRIMARY))
-                                            .child(out_dir_str),
-                                    )
-                                    .child(tool_btn("choose-dir", "Choose…").on_click(
-                                        cx.listener(|this, _, _, cx| this.choose_output_dir(cx)),
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(theme::TEXT_MUTED))
-                                    .child(planned_est),
-                            ),
-                    )
-                    .when_some(self.export_error.clone(), |this, err| {
-                        this.child(
-                            div()
-                                .p_2()
-                                .rounded_md()
-                                .bg(rgb(theme::DANGER_BG))
-                                .text_xs()
-                                .text_color(rgb(theme::DANGER))
-                                .child(err),
-                        )
-                    })
-                    // Active / Completed job progress
-                    .when_some(self.export_job.clone(), |this, job| {
-                        let done_n = job
-                            .files
-                            .iter()
-                            .filter(|f| f.state == ExportState::Done)
-                            .count();
-                        let summary = format!(
-                            "{:?} · {}/{} files · {:.0}% · {:.1}x realtime",
-                            job.state,
-                            done_n,
-                            job.files.len(),
-                            job.progress * 100.0,
-                            job.speed
-                        );
-                        this.child(
-                            div()
-                                .p_3()
-                                .rounded_lg()
-                                .bg(rgb(theme::BG_APP))
-                                .border_1()
-                                .border_color(rgb(theme::BORDER))
-                                .flex()
-                                .flex_col()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(rgb(match job.state {
-                                            ExportState::Done => theme::OK,
-                                            ExportState::Failed => theme::DANGER,
-                                            _ => theme::ACCENT,
-                                        }))
-                                        .child(summary),
-                                )
-                                .child(
-                                    div()
-                                        .w_full()
-                                        .h(px(6.0))
-                                        .rounded_full()
-                                        .bg(rgb(theme::BG_SURFACE))
-                                        .overflow_hidden()
-                                        .child(
-                                            div()
-                                                .h_full()
-                                                .w(gpui::relative(
-                                                    job.progress.clamp(0.0, 1.0) as f32,
-                                                ))
-                                                .bg(rgb(match job.state {
-                                                    ExportState::Done => theme::OK,
-                                                    ExportState::Failed => theme::DANGER,
-                                                    _ => theme::ACCENT,
-                                                })),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .id("export-files-list")
-                                        .max_h(px(140.0))
-                                        .overflow_y_scroll()
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(3.0))
-                                        .children(job.files.iter().map(|f| {
-                                            let st_txt = match f.state {
-                                                ExportState::Done => {
-                                                    format!("Done ({:.1} MB)", f.size_bytes as f64 / 1e6)
-                                                }
-                                                ExportState::Running => {
-                                                    format!("{:.0}%", f.progress * 100.0)
-                                                }
-                                                ExportState::Queued => "Queued".into(),
-                                                ExportState::Canceled => "Canceled".into(),
-                                                ExportState::Failed => f
-                                                    .error
-                                                    .clone()
-                                                    .unwrap_or_else(|| "Failed".into()),
-                                            };
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .justify_between()
-                                                .text_xs()
-                                                .child(
-                                                    div()
-                                                        .text_color(rgb(theme::TEXT_SECONDARY))
-                                                        .child(f.name.clone()),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_color(rgb(match f.state {
-                                                            ExportState::Done => theme::OK,
-                                                            ExportState::Failed => theme::DANGER,
-                                                            _ => theme::TEXT_MUTED,
-                                                        }))
-                                                        .child(st_txt),
-                                                )
-                                        })),
-                                ),
-                        )
-                    })
-                    // Footer buttons
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .pt_1()
-                            .child(
-                                div()
-                                    .when_some(out_dir_reveal, |d, dir| {
-                                        let dir_c = dir.clone();
-                                        d.child(
-                                            tool_btn(
-                                                "reveal-folder",
-                                                if cfg!(target_os = "macos") {
-                                                    "Reveal in Finder"
-                                                } else {
-                                                    "Open Folder"
-                                                },
-                                            )
-                                            .on_click(cx.listener(move |_, _, _, cx| {
-                                                cx.reveal_path(&dir_c);
-                                            })),
-                                        )
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .gap_2()
-                                    .when(running, |d| {
-                                        d.child(
-                                            div()
-                                                .id("cancel-export-btn")
-                                                .px_3()
-                                                .py_1()
-                                                .rounded_md()
-                                                .bg(rgb(theme::DANGER_BG))
-                                                .text_xs()
-                                                .text_color(rgb(theme::DANGER))
-                                                .cursor_pointer()
-                                                .on_click(cx.listener(|this, _, _, _| {
-                                                    if let Some(c) = &this.export_cancel {
-                                                        c.store(true, Ordering::SeqCst);
-                                                    }
-                                                }))
-                                                .child("Cancel Export"),
-                                        )
-                                    })
-                                    .when(!running, |d| {
-                                        d.child(tool_btn("close-export", "Close").on_click(
-                                            cx.listener(|this, _, _, cx| {
-                                                this.export_open = false;
-                                                cx.notify();
-                                            }),
-                                        ))
-                                        .child(
-                                            div()
-                                                .id("start-export-btn")
-                                                .px_4()
-                                                .py_1()
-                                                .rounded_md()
-                                                .bg(rgb(theme::ACCENT))
-                                                .hover(|s| s.bg(rgb(theme::ACCENT_HOVER)))
-                                                .text_xs()
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(rgb(0xFFFFFF))
-                                                .cursor_pointer()
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.start_export(cx);
-                                                }))
-                                                .child("Start Export"),
-                                        )
-                                    }),
-                            ),
-                    ),
-            )
+    fn blur_url_field(&mut self, cx: &mut Context<Self>) {
+        self.onboarding_url_focused = false;
+        self.onboarding_url.deselect();
+        cx.notify();
     }
+
+    fn on_files_dropped(&mut self, paths: &ExternalPaths, cx: &mut Context<Self>) {
+        if self.scan_shared.is_some() {
+            return;
+        }
+        let mut files = paths.paths().iter();
+        match files.find(|p| p.is_file() && is_supported_video(p)) {
+            Some(path) => self.accept_video(path.clone(), cx),
+            None => self.set_status(Tone::Error, "Not a video file"),
+        }
+        cx.notify();
+    }
+}
+
+fn file_name(path: &Path) -> String {
+    path.file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "video".into())
+}
+
+/// Carries everything a scan does not produce over to a rescanned project.
+fn keep_settings(new: &mut Project, before: Project) {
+    new.output_dir = before.output_dir;
+    new.export_mode = before.export_mode;
+    new.exports = before.exports;
+    new.startgg_url = before.startgg_url;
+}
+
+/// Carries trims, labels and approvals made during a match over to its result. `false` when games
+/// were added, split or merged meanwhile, so the result no longer lines up.
+fn keep_edits(matched: &mut [Game], snapshot: &[Game], current: &[Game]) -> bool {
+    if matched.len() != current.len() || snapshot.len() != current.len() {
+        return false;
+    }
+    for (m, was) in matched.iter_mut().zip(snapshot) {
+        let Some(now) = current.iter().find(|g| g.id == m.id) else {
+            return false;
+        };
+        if now != was {
+            *m = Game {
+                set_id: m.set_id.take(),
+                ocr_players: m.ocr_players.take(),
+                recommended_split: m.recommended_split.take(),
+                ..now.clone()
+            };
+        }
+    }
+    true
 }
 
 impl Focusable for VodSplitterApp {
@@ -3128,38 +1804,113 @@ impl Focusable for VodSplitterApp {
 
 impl Render for VodSplitterApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // Free any replaced video/thumbnail textures from the GPU atlas.
-        self.textures.flush_garbage(window);
+        let t = self.theme();
+        // A prompt that closed with its project leaves nothing focused, and keys would go nowhere.
+        if self.prompt.is_none() && !self.focus_handle.is_focused(window) {
+            self.focus_handle.focus(window, cx);
+        }
 
         let body = if self.scan_shared.is_some() {
-            self.render_scanning(cx).into_any_element()
+            self.render_scanning(&t, cx)
         } else if self.model.is_some() {
-            self.render_editor(cx).into_any_element()
+            self.render_editor(&t, cx)
         } else {
-            self.render_welcome(cx).into_any_element()
+            self.render_welcome(&t, cx)
         };
 
         div()
             .id("root-app")
             .size_full()
-            .bg(rgb(theme::BG_APP))
-            .text_color(rgb(theme::TEXT_PRIMARY))
+            .bg(t.bg_app)
+            .text_color(t.text_primary)
             .relative()
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_key_down))
-            .on_drop(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
-                if let Some(first) = paths.paths().first() {
-                    if is_supported_video(first) || first.is_file() {
-                        this.open_video(first.clone(), false, cx);
-                    }
+            .on_action(cx.listener(|this, _: &menus::Undo, _, cx| this.undo(cx)))
+            .on_action(cx.listener(|this, _: &menus::Redo, _, cx| this.redo(cx)))
+            .on_action(cx.listener(|this, _: &menus::OpenVideo, _, cx| {
+                if this.prompt.is_none() && this.scan_shared.is_none() {
+                    this.open_file_dialog(cx);
                 }
             }))
+            .on_action(cx.listener(|_, _: &menus::Minimize, window, _| window.minimize_window()))
+            .on_action(cx.listener(|_, _: &menus::CloseWindow, window, _| window.remove_window()))
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
+                this.on_files_dropped(paths, cx);
+            }))
+            .child(accept_drops_after_typing())
+            .child(track_timeline_drag(cx.entity().downgrade()))
             .child(body)
             .when(self.export_open && self.model.is_some(), |this| {
-                this.child(self.render_export_modal(cx))
+                this.child(self.render_export_modal(&t, cx))
             })
+            .when(
+                matches!(self.drag, TimelineDrag::ZoomStart | TimelineDrag::ZoomEnd),
+                // Keeps the resize cursor when the pointer leaves the strip.
+                |this| this.child(div().absolute().inset_0().occlude().cursor_col_resize()),
+            )
             .when_some(self.prompt.clone(), |this, prompt| this.child(prompt))
     }
+}
+
+/// GPUI ignores hover, and with it file drops, from a key press until the next real mouse move. A
+/// drag from the file manager sends none, so pasting a URL and then dropping a VOD would do nothing.
+/// Such a drag still reaches window-level listeners as a move, which is replayed here as a real one.
+fn accept_drops_after_typing() -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        |_, _, window, _| {
+            window.on_mouse_event(|ev: &MouseMoveEvent, phase, window, cx| {
+                if phase == DispatchPhase::Capture && window.last_input_was_keyboard() {
+                    let ev = ev.clone();
+                    window.defer(cx, move |window, cx| {
+                        window.dispatch_event(PlatformInput::MouseMove(ev), cx);
+                    });
+                }
+            });
+        },
+    )
+    .absolute()
+    .size_0()
+}
+
+/// Follows a grabbed timeline over the whole window. Always listening, because a quick click comes
+/// up before the frame after its press is drawn.
+fn track_timeline_drag(app: WeakEntity<VodSplitterApp>) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |_, _, window, _| {
+            let on_up = app.clone();
+            window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| {
+                if phase != DispatchPhase::Capture {
+                    return;
+                }
+                let _ = app.update(cx, |app, cx| {
+                    if app.drag == TimelineDrag::None {
+                        return;
+                    }
+                    if ev.pressed_button == Some(MouseButton::Left) {
+                        app.drag_timeline(ev.position.x, cx);
+                    } else {
+                        // The button came up where this window could not see it.
+                        app.release_timeline(true, cx);
+                    }
+                });
+            });
+            window.on_mouse_event(move |ev: &MouseUpEvent, phase, _, cx| {
+                if phase != DispatchPhase::Capture || ev.button != MouseButton::Left {
+                    return;
+                }
+                let _ = on_up.update(cx, |app, cx| {
+                    if app.drag != TimelineDrag::None {
+                        app.release_timeline(true, cx);
+                    }
+                });
+            });
+        },
+    )
+    .absolute()
+    .size_0()
 }
 
 fn is_supported_video(path: &Path) -> bool {
@@ -3170,62 +1921,34 @@ fn is_supported_video(path: &Path) -> bool {
         .unwrap_or_default();
     matches!(
         ext.as_str(),
-        "mp4" | "mkv" | "mov" | "ts" | "m2ts" | "webm" | "flv" | "avi"
+        "mp4"
+            | "m4v"
+            | "mkv"
+            | "mov"
+            | "ts"
+            | "mts"
+            | "m2ts"
+            | "webm"
+            | "flv"
+            | "avi"
+            | "wmv"
+            | "mpg"
+            | "mpeg"
     )
-}
-
-fn tool_btn(id: impl Into<SharedString>, label: impl Into<SharedString>) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(id.into())
-        .px_2()
-        .py_1()
-        .rounded_md()
-        .bg(rgb(theme::BG_ELEVATED))
-        .hover(|s| s.bg(rgb(theme::BG_HOVER)))
-        .text_xs()
-        .text_color(rgb(theme::TEXT_PRIMARY))
-        .cursor_pointer()
-        .child(label.into())
-}
-
-fn mini_btn(id: impl Into<SharedString>, label: impl Into<SharedString>) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(id.into())
-        .px_2()
-        .py(px(2.0))
-        .rounded_sm()
-        .bg(rgb(theme::BG_ELEVATED))
-        .hover(|s| s.bg(rgb(theme::BG_HOVER)))
-        .text_xs()
-        .text_color(rgb(theme::TEXT_SECONDARY))
-        .cursor_pointer()
-        .child(label.into())
-}
-
-fn status_pill(included: bool, checked: bool, needs_check: bool) -> impl IntoElement {
-    let (bg, fg, txt) = if !included {
-        (theme::BG_APP, theme::TEXT_MUTED, "Skipped")
-    } else if checked {
-        (theme::OK_BG, theme::OK, "✓")
-    } else if needs_check {
-        (theme::WARN_BG, theme::WARN, "Check")
-    } else {
-        (theme::OK_BG, theme::OK, "Auto")
-    };
-    div()
-        .px_2()
-        .py(px(1.0))
-        .rounded_full()
-        .bg(rgb(bg))
-        .text_xs()
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(rgb(fg))
-        .child(txt)
 }
 
 fn main() {
     let initial_file = std::env::args().nth(1).map(PathBuf::from);
-    application().run(move |cx: &mut App| {
+    let open_requests = OpenRequests::default();
+    let app = application();
+    let opened = Arc::clone(&open_requests);
+    app.on_open_urls(move |urls| {
+        if let Ok(mut q) = opened.lock() {
+            q.extend(urls.iter().filter_map(|u| menus::file_url_path(u)));
+        }
+    });
+    app.run(move |cx: &mut App| {
+        menus::install(cx);
         cx.on_window_closed(|cx, _window_id| {
             if cx.windows().is_empty() {
                 cx.quit();
@@ -3238,6 +1961,7 @@ fn main() {
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_min_size: Some(size(px(1200.0), px(720.0))),
                 titlebar: Some(gpui::TitlebarOptions {
                     title: Some("Smash VOD Splitter".into()),
                     ..Default::default()
@@ -3246,9 +1970,79 @@ fn main() {
             },
             move |window, cx| {
                 cx.activate(true);
-                cx.new(|cx| VodSplitterApp::new(window, cx, init))
+                cx.new(|cx| VodSplitterApp::new(window, cx, init, open_requests))
             },
         )
         .detach_and_log_err(cx);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn game(id: &str, start: f64, end: f64) -> Game {
+        Game {
+            id: id.into(),
+            start,
+            end,
+            go: start,
+            stop: end,
+            start_confidence: 1.0,
+            end_confidence: 1.0,
+            confidence: 1.0,
+            flags: Vec::new(),
+            label: String::new(),
+            included: true,
+            checked: false,
+            set_id: Some("s0".into()),
+            same_as_prev: None,
+            recommended_split: None,
+            ocr_players: None,
+        }
+    }
+
+    #[test]
+    fn match_keeps_trims_made_while_it_ran() {
+        let snapshot = vec![game("g1", 0.0, 100.0), game("g2", 120.0, 200.0)];
+        let mut current = snapshot.clone();
+        current[1].end = 205.5;
+        current[1].label = "Decider".into();
+        let mut matched = snapshot.clone();
+        for g in &mut matched {
+            g.set_id = Some("s1".into());
+            g.ocr_players = Some("A vs B".into());
+        }
+
+        assert!(keep_edits(&mut matched, &snapshot, &current));
+        assert_eq!((matched[0].end, matched[1].end), (100.0, 205.5));
+        assert_eq!(matched[1].label, "Decider");
+        assert_eq!(matched[1].set_id.as_deref(), Some("s1"));
+        assert_eq!(matched[1].ocr_players.as_deref(), Some("A vs B"));
+    }
+
+    #[test]
+    fn a_rescan_keeps_the_export_setup_and_bracket() {
+        let path = PathBuf::from("/v/a.mp4");
+        let mut before = Project::new("id".into(), path.clone(), Media::default());
+        before.output_dir = Some("/clips".into());
+        before.export_mode = vod_core::types::ExportMode::Exact;
+        before.startgg_url = Some("https://www.start.gg/x".into());
+        before.games = vec![game("g1", 0.0, 100.0)];
+        let mut new = Project::new("id".into(), path, Media::default());
+        keep_settings(&mut new, before);
+        assert_eq!(new.output_dir, Some("/clips".into()));
+        assert_eq!(new.export_mode, vod_core::types::ExportMode::Exact);
+        assert_eq!(new.startgg_url.as_deref(), Some("https://www.start.gg/x"));
+        assert!(new.games.is_empty());
+    }
+
+    #[test]
+    fn match_is_refused_after_a_split_or_replacement() {
+        let snapshot = vec![game("g1", 0.0, 100.0)];
+        let split = vec![game("g1", 0.0, 50.0), game("g9", 50.0, 100.0)];
+        assert!(!keep_edits(&mut snapshot.clone(), &snapshot, &split));
+        let replaced = vec![game("g7", 0.0, 100.0)];
+        assert!(!keep_edits(&mut snapshot.clone(), &snapshot, &replaced));
+    }
 }

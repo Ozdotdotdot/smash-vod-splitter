@@ -1,3 +1,4 @@
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom};
@@ -23,6 +24,23 @@ pub fn video_id(path: &Path) -> io::Result<String> {
     }
     let digest = h.finalize();
     Ok(digest[..12].iter().map(|b| format!("{b:02x}")).collect())
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemeMode {
+    #[default]
+    Dark,
+    Light,
+}
+
+impl ThemeMode {
+    pub fn toggled(self) -> Self {
+        match self {
+            Self::Dark => Self::Light,
+            Self::Light => Self::Dark,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -86,6 +104,37 @@ impl Store {
         Ok(())
     }
 
+    fn prefs_path(&self) -> PathBuf {
+        self.root.join("prefs.json")
+    }
+
+    fn load_prefs(&self) -> serde_json::Map<String, serde_json::Value> {
+        fs::read(self.prefs_path())
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default()
+    }
+
+    /// Saved appearance, or the default when `prefs.json` is missing or unreadable.
+    pub fn load_theme(&self) -> ThemeMode {
+        self.load_prefs()
+            .remove("theme")
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default()
+    }
+
+    /// Saves the appearance and leaves every other key in `prefs.json` as it was.
+    pub fn save_theme(&self, mode: ThemeMode) -> io::Result<()> {
+        let to_io = |e| io::Error::new(io::ErrorKind::Other, e);
+        let mut prefs = self.load_prefs();
+        prefs.insert("theme".into(), serde_json::to_value(mode).map_err(to_io)?);
+        let json = serde_json::to_vec_pretty(&prefs).map_err(to_io)?;
+        fs::create_dir_all(&self.root)?;
+        let tmp = self.root.join("prefs.json.tmp");
+        fs::write(&tmp, json)?;
+        fs::rename(&tmp, self.prefs_path())
+    }
+
     fn recents_path(&self) -> PathBuf {
         self.root.join("recents.json")
     }
@@ -127,5 +176,42 @@ impl Store {
         fs::write(&tmp, json)?;
         fs::rename(&tmp, &dest)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_store(name: &str) -> Store {
+        let root = std::env::temp_dir().join(format!("vod-store-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        Store::open(root)
+    }
+
+    #[test]
+    fn theme_defaults_to_dark_and_round_trips() {
+        let store = temp_store("theme");
+        assert_eq!(store.load_theme(), ThemeMode::Dark);
+        for mode in [ThemeMode::Light, ThemeMode::Dark, ThemeMode::Light] {
+            store.save_theme(mode).unwrap();
+            assert_eq!(store.load_theme(), mode);
+        }
+        fs::remove_dir_all(store.root()).unwrap();
+    }
+
+    #[test]
+    fn unreadable_prefs_fall_back_and_other_keys_are_kept() {
+        let store = temp_store("prefs");
+        fs::create_dir_all(store.root()).unwrap();
+        fs::write(store.prefs_path(), b"{ not json").unwrap();
+        assert_eq!(store.load_theme(), ThemeMode::Dark);
+
+        fs::write(store.prefs_path(), br#"{"theme":"sepia","volume":3}"#).unwrap();
+        assert_eq!(store.load_theme(), ThemeMode::Dark);
+        store.save_theme(ThemeMode::Light).unwrap();
+        assert_eq!(store.load_theme(), ThemeMode::Light);
+        assert_eq!(store.load_prefs()["volume"], 3);
+        fs::remove_dir_all(store.root()).unwrap();
     }
 }
