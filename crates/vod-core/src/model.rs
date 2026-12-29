@@ -21,6 +21,7 @@ struct Snapshot {
     games: Vec<Game>,
     sets: Vec<VodSet>,
     startgg_url: Option<String>,
+    tournament_name: Option<String>,
 }
 
 /// Number at the end of an id like `g12`. Ids without one count as zero.
@@ -79,6 +80,7 @@ impl EditorModel {
             games: std::mem::replace(&mut p.games, snap.games),
             sets: std::mem::replace(&mut p.sets, snap.sets),
             startgg_url: std::mem::replace(&mut p.startgg_url, snap.startgg_url),
+            tournament_name: std::mem::replace(&mut p.tournament_name, snap.tournament_name),
         };
         p.updated_unix = now_unix();
         was
@@ -89,6 +91,7 @@ impl EditorModel {
             games: self.project.games.clone(),
             sets: self.project.sets.clone(),
             startgg_url: self.project.startgg_url.clone(),
+            tournament_name: self.project.tournament_name.clone(),
         });
         if self.undo.len() > 200 {
             self.undo.remove(0);
@@ -326,6 +329,11 @@ impl EditorModel {
             return None;
         }
         self.push_undo();
+        let number = self.project.games[..idx]
+            .iter()
+            .filter(|g| g.set_id.as_deref() == Some(old_set_id.as_str()))
+            .count()
+            + 1;
         let new_set_id = self.alloc_id("s");
         let mut min_s = f64::INFINITY;
         let mut max_e = 0.0f64;
@@ -358,6 +366,15 @@ impl EditorModel {
                 .reduce(f64::max)
             {
                 old_set.end = last_end;
+            }
+            // Doubts about this very split are settled now.
+            let asked = old_set.flags.len();
+            let here = format!("@ G{number}");
+            old_set
+                .flags
+                .retain(|f| !f.message.ends_with(&here) && (f.code != "too_many_games" || number > 6));
+            if old_set.flags.is_empty() && asked > 0 {
+                old_set.confidence = 1.0;
             }
         }
         self.normalize();
@@ -502,11 +519,13 @@ impl EditorModel {
         games: Vec<Game>,
         sets: Vec<VodSet>,
         url: String,
+        tournament_name: Option<String>,
     ) {
         self.push_undo();
         self.project.games = games;
         self.project.sets = sets;
         self.project.startgg_url = Some(url);
+        self.project.tournament_name = tournament_name;
         self.reserve_ids();
         self.normalize();
     }
@@ -794,11 +813,33 @@ mod tests {
     fn undo_reverts_the_matched_bracket() {
         let mut m = sample_model();
         let (games, sets) = (m.project.games.clone(), m.project.sets.clone());
-        m.apply_startgg_alignment(games, sets, "https://www.start.gg/a".into());
+        let name = Some("Supernova 2026".to_string());
+        m.apply_startgg_alignment(games, sets, "https://www.start.gg/a".into(), name.clone());
         assert!(m.undo());
         assert_eq!(m.project.startgg_url, None);
+        assert_eq!(m.project.tournament_name, None);
         assert!(m.redo());
+        assert_eq!(m.project.tournament_name, name);
         assert_eq!(m.project.startgg_url.as_deref(), Some("https://www.start.gg/a"));
+    }
+
+    #[test]
+    fn splitting_where_the_scan_was_unsure_settles_it() {
+        let mut m = sample_model();
+        let flag = |code: &str, msg: &str| crate::types::Flag::new(code, msg);
+        m.project.sets[0].confidence = 0.6;
+        m.project.sets[0].flags = vec![
+            flag("set_boundary_unsure", "Check split @ G3"),
+            flag("too_many_games", "7 games"),
+        ];
+        assert!(m.break_set_at("g3").is_some());
+        assert!(!m.project.sets[0].needs_check());
+        m.undo();
+        assert!(m.project.sets[0].needs_check());
+
+        assert!(m.break_set_at("g2").is_some(), "another place leaves the question open");
+        assert_eq!(m.project.sets[0].flags.len(), 1);
+        assert!(m.project.sets[0].needs_check());
     }
 
     #[test]

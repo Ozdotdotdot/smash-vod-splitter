@@ -27,6 +27,8 @@ fn bindings() -> Vec<KeyBinding> {
             KeyBinding::new("cmd-w", CloseWindow, None),
             KeyBinding::new("cmd-m", Minimize, None),
         ]);
+    } else {
+        keys.push(KeyBinding::new("ctrl-y", Redo, None));
     }
     keys
 }

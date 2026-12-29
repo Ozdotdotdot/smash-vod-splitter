@@ -1,45 +1,43 @@
 //! Export sheet.
 
-use gpui::{AnyElement, Context, Div, FontWeight, SharedString, div, prelude::*, px};
+use gpui::{AnyElement, Context, FontWeight, MouseButton, div, prelude::*, px};
+use std::path::Path;
 use std::sync::atomic::Ordering;
 use vod_core::types::{ExportFile, ExportJob, ExportMode, ExportState, format_hms};
 
-use crate::theme::Theme;
+use crate::icons;
+use crate::theme::{CONTROL, META, SHEET_TITLE, Theme, TypeExt, tabular};
 use crate::widgets::{
-    button, count, divider, figures, format_bytes, primary_button, progress_bar, section_label,
-    segment, segment_group, tinted_button,
+    count, figures, format_bytes, glass, hairline, icon_button, lead, link_action, primary_button,
+    progress_line, text_action, text_tab,
 };
 use crate::{ExportScope, VodSplitterApp};
 
-fn state_label(state: ExportState) -> &'static str {
-    match state {
-        ExportState::Queued => "Queued",
-        ExportState::Running => "Exporting",
-        ExportState::Done => "Done",
-        ExportState::Failed => "Failed",
-        ExportState::Canceled => "Canceled",
-    }
-}
+const FILE_ROW_H: f32 = 36.0;
+/// Rows shown before the file list scrolls (half row peeks out to show scrollability).
+const FILE_ROWS: f32 = 5.5;
 
 /// File name without its set folder, which repeats the set title.
 fn clip_name(name: &str) -> &str {
     name.rsplit(['/', '\\']).next().unwrap_or(name)
 }
 
-fn file_status(f: &ExportFile, job: ExportState) -> String {
-    match f.state {
-        ExportState::Done => {
+/// Right-hand text of a file: its length while it waits, then how it went.
+fn file_status(f: &ExportFile, job: Option<ExportState>) -> String {
+    match (f.state, job) {
+        (ExportState::Done, _) => {
             let size = format_bytes(f.size_bytes);
             match lead_in(f) {
-                Some(lead) => format!("-{lead:.1}s lead-in · {size}"),
+                Some(lead) => format!("-{lead:.1}s · {size}"),
                 None => size,
             }
         }
-        ExportState::Running => format!("{:.0}%", f.progress * 100.0),
-        ExportState::Failed => f.error.clone().unwrap_or_else(|| "Failed".into()),
+        (ExportState::Running, _) => format!("{:.0}%", f.progress * 100.0),
+        (ExportState::Failed, _) => f.error.clone().unwrap_or_else(|| "Failed".into()),
+        (ExportState::Canceled, _) => "Canceled".into(),
         // The export ended before it got to this file.
-        ExportState::Queued if job != ExportState::Running => "Not exported".into(),
-        other => state_label(other).into(),
+        (ExportState::Queued, Some(job)) if job != ExportState::Running => "Not exported".into(),
+        (ExportState::Queued, _) => format_hms(f.end - f.start),
     }
 }
 
@@ -50,266 +48,255 @@ fn lead_in(f: &ExportFile) -> Option<f64> {
         .filter(|lead| *lead > 0.05)
 }
 
-/// `3 / 12 files · 43% · 1213x · 0:18 left`
-fn job_summary(job: &ExportJob) -> String {
-    let done = job.files.iter().filter(|f| f.state == ExportState::Done);
-    let mut parts = vec![format!(
-        "{} / {}",
-        done.count(),
-        count(job.files.len(), "file")
-    )];
-    if job.state == ExportState::Running {
-        parts.push(format!("{:.0}%", job.progress * 100.0));
+/// `43% · 12s left · 976×`
+fn job_progress(job: &ExportJob) -> String {
+    let mut parts = vec![format!("{:.0}%", job.progress * 100.0)];
+    if let Some(eta) = job.eta_seconds {
+        parts.push(if eta < 59.5 {
+            format!("{eta:.0}s left")
+        } else {
+            format!("{} left", format_hms(eta))
+        });
     }
     if job.speed >= 0.5 {
-        parts.push(format!("{:.0}x", job.speed));
-    }
-    if let (ExportState::Running, Some(eta)) = (job.state, job.eta_seconds) {
-        parts.push(format!("{} left", format_hms(eta)));
+        parts.push(format!("{:.0}×", job.speed));
     }
     parts.join(" · ")
 }
 
-fn error_box(t: &Theme, text: String) -> Div {
-    div()
-        .flex_shrink_0()
-        .px_3()
-        .py_2()
-        .rounded_lg()
-        .bg(t.danger_soft)
-        .text_xs()
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(t.danger_text)
-        .child(text)
+fn show_folder() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "Show in Finder"
+    } else if cfg!(target_os = "windows") {
+        "Show in Explorer"
+    } else {
+        "Open Folder"
+    }
+}
+
+impl ExportScope {
+    fn noun(self) -> &'static str {
+        match self {
+            Self::SetsOnly => "set",
+            Self::GamesOnly => "game",
+            Self::SetsAndGames => "file",
+        }
+    }
 }
 
 impl VodSplitterApp {
-    pub(crate) fn render_export_modal(&self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let Some(model) = &self.model else {
-            return div().into_any_element();
-        };
-        let proj = &model.project;
-        let mode = proj.export_mode;
-        let running = self.export_shared.is_some();
-        let folder = proj
-            .output_dir
-            .as_ref()
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|| "Not chosen".into());
+    /// A changed option leaves the finished export behind and plans the next one.
+    fn change_export(&mut self, change: impl FnOnce(&mut Self), cx: &mut Context<Self>) {
+        if self.export_shared.is_some() {
+            return;
+        }
+        self.export_job = None;
+        self.export_unseen = false;
+        self.export_error = None;
+        change(self);
+        self.refresh_export_plan();
+        cx.notify();
+    }
 
-        let estimate = match self.export_plan.as_ref().map(|p| (&p.files, p.bytes)) {
+    pub(crate) fn render_export_sheet(&self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let header = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(div().typ(SHEET_TITLE).child("Export"))
+            .child(
+                icon_button(t, "close-export", icons::CLOSE)
+                    .mr(px(-6.0))
+                    .on_click(cx.listener(|this, _, _, cx| this.close_export_sheet(cx))),
+            );
+        let sheet = div()
+            .p(px(28.0))
+            .flex()
+            .flex_col()
+            .child(header)
+            .child(self.render_export_lead(t).mt(px(6.0)))
+            .child(self.render_scope_tabs(t, cx).mt(px(14.0)))
+            .child(hairline(t))
+            .child(self.render_cuts_row(t, cx))
+            .child(hairline(t))
+            .child(self.render_folder_row(t, cx))
+            .child(hairline(t))
+            .children(self.render_files(t))
+            .children(self.export_problem().map(|text| {
+                div()
+                    .mt(px(14.0))
+                    .typ(CONTROL)
+                    .text_color(t.danger)
+                    .child(text)
+            }))
+            .child(self.render_export_footer(t, cx));
+
+        div()
+            .id("export-scrim")
+            .absolute()
+            .inset_0()
+            .occlude()
+            .bg(t.scrim)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.close_export_sheet(cx);
+                }),
+            )
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                glass(t, sheet)
+                    .w(px(560.0))
+                    .occlude()
+                    .on_any_mouse_down(|_, _, cx| cx.stop_propagation()),
+            )
+            .into_any_element()
+    }
+
+    fn export_problem(&self) -> Option<String> {
+        let job = self.export_job.as_ref().and_then(|j| j.error.clone());
+        self.export_error.clone().or(job)
+    }
+
+    fn render_export_lead(&self, t: &Theme) -> gpui::Div {
+        // A finished export says what it wrote, anything else what it would write.
+        let done = self.export_job.as_ref().filter(|j| j.state == ExportState::Done);
+        if let Some(job) = done {
+            let files = count(job.files.len(), "file");
+            let size = format_bytes(job.files.iter().map(|f| f.size_bytes).sum());
+            return lead(
+                t,
+                &[(&files, true), (" exported, ", false), (&size, true), (".", false)],
+            );
+        }
+        match self.export_plan.as_ref().map(|p| (&p.files, p.bytes)) {
             Some((Ok(files), bytes)) => {
-                format!("{} · ~{}", count(files.len(), "file"), format_bytes(bytes))
+                let (files, size) = (count(files.len(), "file"), format_bytes(bytes));
+                lead(
+                    t,
+                    &[(&files, true), (", about ", false), (&size, true), (".", false)],
+                )
             }
-            Some((Err(_), _)) => "Nothing selected".into(),
-            None => String::new(),
-        };
+            Some((Err(_), _)) => lead(t, &[("Nothing to export here.", false)]),
+            None => lead(t, &[("Choose a folder first.", false)]),
+        }
+    }
 
-        let scopes = [
-            (ExportScope::SetsAndGames, "Sets + Games"),
+    fn render_scope_tabs(&self, t: &Theme, cx: &mut Context<Self>) -> gpui::Div {
+        let tabs = [
             (ExportScope::SetsOnly, "Sets"),
+            (ExportScope::SetsAndGames, "Sets and games"),
             (ExportScope::GamesOnly, "Games"),
         ]
         .map(|(scope, label)| {
-            segment(
-                t,
-                format!("scope-{label}"),
-                label,
-                self.export_scope == scope,
-            )
-            .on_click(cx.listener(move |this, _, _, cx| {
-                if this.export_shared.is_none() {
-                    this.export_scope = scope;
-                    this.export_error = None;
-                    this.refresh_export_plan();
-                    cx.notify();
-                }
-            }))
+            let active = self.export_scope == scope;
+            text_tab(t, format!("scope-{label}"), label, 36.0, active, None).on_click(cx.listener(
+                move |this, _, _, cx| {
+                    this.change_export(|app| app.export_scope = scope, cx);
+                },
+            ))
         });
+        div().flex().gap(px(20.0)).children(tabs)
+    }
 
-        let hover = t.hairline_strong;
-        let modes = [
-            (
-                ExportMode::Fast,
-                "mode-fast",
-                "Fast",
-                "No re-encode · may start early".to_string(),
-            ),
-            (
-                ExportMode::Exact,
-                "mode-exact",
-                "Exact",
-                "Re-encodes · exact cuts".to_string(),
-            ),
-        ]
-        .map(|(value, id, label, detail)| {
-            let active = mode == value;
-            div()
-                .id(id)
-                .flex_1()
-                .min_w_0()
-                .px_3()
-                .py(px(10.0))
-                .rounded_lg()
-                .border_1()
-                .map(|d| {
-                    if active {
-                        d.bg(t.accent_soft).border_color(t.accent)
-                    } else {
-                        d.border_color(t.hairline)
-                            .hover(|s| s.border_color(hover))
-                    }
-                })
-                .flex()
-                .flex_col()
-                .gap(px(2.0))
-                .cursor_pointer()
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if this.export_shared.is_some() {
-                        return;
-                    }
-                    if let Some(m) = &mut this.model {
-                        m.project.export_mode = value;
-                        this.save_now();
-                        this.refresh_export_plan();
-                        cx.notify();
-                    }
-                }))
-                .child(
-                    div()
-                        .text_sm()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(t.text_primary)
-                        .child(label),
+    fn render_cuts_row(&self, t: &Theme, cx: &mut Context<Self>) -> gpui::Div {
+        let mode = self.model.as_ref().map(|m| m.project.export_mode);
+        let tabs = [(ExportMode::Fast, "Fast"), (ExportMode::Exact, "Exact")].map(
+            |(value, label)| {
+                let active = mode == Some(value);
+                text_tab(t, format!("cuts-{label}"), label, 26.0, active, None).on_click(
+                    cx.listener(move |this, _, _, cx| {
+                        let change = |app: &mut Self| {
+                            if let Some(m) = &mut app.model {
+                                m.project.export_mode = value;
+                            }
+                            app.save_now();
+                        };
+                        this.change_export(change, cx);
+                    }),
                 )
-                .child(
-                    div()
-                        .truncate()
-                        .text_xs()
-                        .text_color(t.text_secondary)
-                        .child(detail),
-                )
-        });
-
-        let sheet = div()
-            .w(px(580.0))
-            .max_h(px(690.0))
-            .bg(t.bg_panel)
-            .border_1()
-            .border_color(t.hairline_strong)
-            .rounded_xl()
-            .shadow_lg()
-            .p_5()
-            .flex()
-            .flex_col()
-            .gap_4()
+            },
+        );
+        let about = match mode {
+            Some(ExportMode::Exact) => "Re-encodes. Starts on the exact frame, takes longer.",
+            _ => "Copies the video. Clips may start a few seconds early.",
+        };
+        div()
+            .py(px(12.0))
             .child(
                 div()
                     .flex()
                     .items_center()
                     .justify_between()
-                    .child(
-                        div()
-                            .text_lg()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(t.text_primary)
-                            .child("Export"),
-                    )
-                    .child(segment_group(t).children(scopes)),
+                    .child(div().typ(CONTROL).child("Cuts"))
+                    .child(div().flex().gap(px(16.0)).children(tabs)),
             )
-            .child(divider(t))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(section_label(t, "Mode"))
-                    .child(div().flex().gap_2().children(modes)),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(section_label(t, "Folder"))
-                    .child(
-                        div()
-                            .h(px(40.0))
-                            .pl_3()
-                            .pr(px(6.0))
-                            .rounded_lg()
-                            .bg(t.bg_app)
-                            .border_1()
-                            .border_color(t.hairline)
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .text_ellipsis_middle()
-                                    .text_xs()
-                                    .text_color(t.text_primary)
-                                    .child(folder),
-                            )
-                            .child(
-                                button(t, "choose-dir", "Choose…").on_click(
-                                    cx.listener(|this, _, _, cx| this.choose_output_dir(cx)),
-                                ),
-                            ),
-                    ),
-            )
-            .when_some(self.export_error.clone(), |d, err| {
-                d.child(error_box(t, err))
-            })
-            .when_some(self.export_job.as_ref(), |d, job| {
-                d.child(divider(t)).child(self.render_export_job(t, job))
-            })
-            .child(divider(t))
-            .child(self.render_export_footer(t, estimate, running, cx));
-
-        div()
-            .absolute()
-            .inset_0()
-            .occlude()
-            .bg(t.backdrop)
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(sheet)
-            .into_any_element()
+            .child(div().mt(px(4.0)).typ(META).text_color(t.ink_2).child(about))
     }
 
-    fn render_export_job(&self, t: &Theme, job: &ExportJob) -> AnyElement {
-        let (color, text) = match job.state {
-            ExportState::Done => (t.ok, t.ok_text),
-            ExportState::Failed => (t.danger, t.danger_text),
-            _ => (t.accent, t.text_primary),
+    fn render_folder_row(&self, t: &Theme, cx: &mut Context<Self>) -> gpui::Div {
+        let dir = self.model.as_ref().and_then(|m| m.project.output_dir.as_ref());
+        let path = dir.map_or("Not chosen".into(), |p| short_path(p));
+        div()
+            .h(px(48.0))
+            .flex()
+            .items_center()
+            .gap(px(20.0))
+            .child(div().flex_shrink_0().typ(CONTROL).child("Folder"))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .justify_end()
+                    .child(
+                        div()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis_middle()
+                            .typ(META)
+                            .child(path),
+                    ),
+            )
+            .child(
+                link_action(t, "change-folder", "Change").on_click(cx.listener(
+                    |this, _, _, cx| {
+                        if this.export_shared.is_none() {
+                            this.choose_output_dir(cx);
+                        }
+                    },
+                )),
+            )
+    }
+
+    /// The running or finished export's files, or the ones the next export would write.
+    fn render_files(&self, t: &Theme) -> Option<AnyElement> {
+        let job = self.export_job.as_ref();
+        let files = match (job, &self.export_plan) {
+            (Some(job), _) => &job.files,
+            (None, Some(plan)) => plan.files.as_ref().ok()?,
+            _ => return None,
         };
-        let label = if self.export_is_foreign() {
-            format!("{} · {}", state_label(job.state), self.export_source)
-        } else {
-            state_label(job.state).to_string()
-        };
-        let rows = job.files.iter().enumerate().map(|(i, f)| {
-            let state_color = match f.state {
-                ExportState::Done => t.ok_text,
-                ExportState::Failed => t.danger_text,
-                ExportState::Running => t.text_primary,
-                _ => t.text_muted,
+        let foreign = job.is_some() && self.export_is_foreign();
+        let state = job.map(|j| j.state);
+        let rows = files.iter().enumerate().map(|(i, f)| {
+            let color = match f.state {
+                ExportState::Failed => t.danger,
+                ExportState::Running => t.ink,
+                _ => t.ink_2,
             };
             div()
                 .w_full()
                 .flex_shrink_0()
-                .h(px(26.0))
+                .h(px(FILE_ROW_H))
                 .when(i > 0, |d| d.border_t_1().border_color(t.hairline))
                 .flex()
                 .items_center()
-                .gap_3()
-                .text_xs()
+                .gap(px(20.0))
                 .child(
                     div()
                         .flex_1()
@@ -317,134 +304,142 @@ impl VodSplitterApp {
                         .overflow_hidden()
                         .whitespace_nowrap()
                         .text_ellipsis_middle()
-                        .text_color(t.text_primary)
+                        .typ(CONTROL)
                         .child(clip_name(&f.name).to_string()),
                 )
                 .child(
-                    figures(file_status(f, job.state))
+                    figures(file_status(f, state))
                         .flex_shrink(1.0)
                         .max_w(px(260.0))
                         .truncate()
-                        .text_color(state_color),
+                        .typ(META)
+                        .text_color(color),
                 )
         });
-
-        div()
-            .min_h_0()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_3()
-                    .text_xs()
-                    .child(
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .when(foreign, |d| {
+                    d.child(
                         div()
-                            .min_w_0()
+                            .pt(px(12.0))
+                            .typ(META)
+                            .text_color(t.ink_2)
                             .truncate()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(text)
-                            .child(label),
+                            .child(format!("From {}", self.export_source)),
                     )
-                    .child(figures(job_summary(job)).text_color(t.text_secondary)),
-            )
-            .when_some(job.error.clone(), |d, err| d.child(error_box(t, err)))
-            .child(progress_bar(t, job.progress, color))
-            .child(
-                div()
-                    .id("export-files-list")
-                    .max_h(px(160.0))
-                    .overflow_y_scroll()
-                    .child(
-                        div()
-                            .w_full()
-                            .flex_shrink_0()
-                            .flex()
-                            .flex_col()
-                            .children(rows),
-                    ),
-            )
-            .into_any_element()
+                })
+                .child(
+                    div()
+                        .id("export-files")
+                        .max_h(px(FILE_ROW_H * FILE_ROWS))
+                        .overflow_y_scroll()
+                        .flex()
+                        .flex_col()
+                        .children(rows),
+                )
+                .into_any_element(),
+        )
     }
 
-    fn render_export_footer(
-        &self,
-        t: &Theme,
-        estimate: String,
-        running: bool,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let reveal: SharedString = if cfg!(target_os = "macos") {
-            "Reveal in Finder".into()
-        } else {
-            "Open Folder".into()
-        };
-        // Files of a listed export are in the folder it was started with, whatever is chosen now.
-        let wrote = |j: &&ExportJob| j.files.iter().any(|f| f.state == ExportState::Done);
-        let folder = match self.export_job.as_ref().filter(wrote) {
-            Some(job) => Some(job.output_dir.clone()),
-            None => self
-                .model
-                .as_ref()
-                .filter(|_| self.export_plan.as_ref().is_some_and(|p| p.folder_exists))
-                .and_then(|m| m.project.output_dir.clone()),
-        };
-        let own_job = self.export_job.as_ref().filter(|_| !self.export_is_foreign());
-        let finished = !running && own_job.is_some();
-        // Once everything is written, looking at it comes before writing it again.
-        let reveal_first = finished && own_job.is_some_and(|j| j.state == ExportState::Done);
-        let export_label = if finished { "Export Again" } else { "Export" };
+    fn render_export_footer(&self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let bar = div()
+            .mt(px(16.0))
+            .h(px(36.0))
+            .flex()
+            .items_center()
+            .justify_end()
+            .gap(px(20.0));
 
-        let reveal = folder.map(|dir| {
-            if reveal_first {
-                primary_button(t, "reveal-folder", reveal)
-            } else {
-                button(t, "reveal-folder", reveal)
-            }
-            .on_click(cx.listener(move |_, _, _, cx| cx.reveal_path(&dir)))
-        });
-        let action = if running {
-            tinted_button("cancel-export-btn", "Cancel Export", t.danger_text, t.danger_soft)
-                .on_click(cx.listener(|this, _, _, _| {
+        if self.export_shared.is_some() {
+            let (fraction, text) = self
+                .export_job
+                .as_ref()
+                .map_or((0.0, String::new()), |j| (j.progress, job_progress(j)));
+            let cancel = text_action(t, "cancel-export", "Cancel").on_click(cx.listener(
+                |this, _, _, _| {
                     if let Some(c) = &this.export_cancel {
                         c.store(true, Ordering::SeqCst);
                     }
-                }))
-        } else {
-            if reveal_first {
-                button(t, "start-export-btn", export_label)
-            } else {
-                primary_button(t, "start-export-btn", export_label)
-            }
-            .on_click(cx.listener(|this, _, _, cx| this.start_export(cx)))
+                },
+            ));
+            return div()
+                .child(progress_line(t, fraction))
+                .child(
+                    bar.justify_between()
+                        .child(cancel)
+                        .child(figures(text).typ(CONTROL).text_color(t.ink_2)),
+                )
+                .into_any_element();
+        }
+
+        let foreign = self.export_job.is_some() && self.export_is_foreign();
+        let job = self.export_job.as_ref();
+        let wrote = job.is_some_and(|j| j.files.iter().any(|f| f.state == ExportState::Done));
+        let done = job.is_some_and(|j| j.state == ExportState::Done);
+        let planned = match self.export_plan.as_ref().map(|p| &p.files) {
+            Some(Ok(files)) => files.len(),
+            _ => 0,
         };
-        let close = button(t, "close-export", "Close")
-            .on_click(cx.listener(|this, _, _, cx| this.close_export_sheet(cx)));
+        let export = || cx.listener(|this: &mut Self, _: &gpui::ClickEvent, _, cx| this.start_export(cx));
+        // Files are in the folder their export started with, whatever is chosen now.
+        let reveal = job.filter(|_| wrote).map(|j| {
+            let dir = j.output_dir.clone();
+            move |_: &gpui::ClickEvent, _: &mut gpui::Window, cx: &mut gpui::App| {
+                cx.reveal_path(&dir)
+            }
+        });
 
         div()
-            .flex_shrink_0()
-            .flex()
-            .items_center()
-            .gap_2()
+            .child(hairline(t))
             .child(
-                figures(estimate)
-                    .text_xs()
-                    .text_color(t.text_secondary),
+                bar.map(|d| match (reveal, done) {
+                    // Once everything is written, looking at it comes before writing it again.
+                    (Some(reveal), true) => d
+                        .when(!foreign, |d| {
+                            d.child(
+                                text_action(t, "start-export", "Export again").on_click(export()),
+                            )
+                        })
+                        .child(
+                            primary_button(t, "show-folder", show_folder(), 36.0, true)
+                                .on_click(reveal),
+                        ),
+                    (reveal, _) => {
+                        let label = if job.is_some() && !foreign {
+                            "Export again".to_string()
+                        } else {
+                            format!("Export {}", count(planned, self.export_scope.noun()))
+                        };
+                        d.child(match reveal {
+                            Some(reveal) => {
+                                text_action(t, "show-folder", show_folder()).on_click(reveal)
+                            }
+                            None => text_action(t, "cancel-sheet", "Cancel").on_click(
+                                cx.listener(|this, _, _, cx| this.close_export_sheet(cx)),
+                            ),
+                        })
+                        .child(
+                            primary_button(t, "start-export", label, 36.0, planned > 0)
+                                .when(planned > 0, |d| d.on_click(export())),
+                        )
+                    }
+                })
+                .font_weight(FontWeight::MEDIUM)
+                .font_features(tabular()),
             )
-            .child(div().flex_1())
-            .child(close)
-            // The primary button always sits last.
-            .map(|d| {
-                if reveal_first {
-                    d.child(action).children(reveal)
-                } else {
-                    d.children(reveal).child(action)
-                }
-            })
             .into_any_element()
+    }
+}
+
+/// The path as people write it: `~` for the home folder, except on Windows, which has no such habit.
+fn short_path(path: &Path) -> String {
+    let home = std::env::home_dir().filter(|h| !cfg!(windows) && h.parent().is_some());
+    match home.as_deref().and_then(|h| path.strip_prefix(h).ok()) {
+        Some(rest) if rest.as_os_str().is_empty() => "~".into(),
+        Some(rest) => format!("~/{}", rest.display()),
+        None => path.display().to_string(),
     }
 }
 
@@ -464,43 +459,44 @@ mod tests {
             actual_start,
             state,
             progress: 0.5,
-            size_bytes: 50_000_000,
+            size_bytes: 625_000_000,
             error: None,
         }
     }
 
     #[test]
-    fn finished_fast_files_show_their_lead_in() {
-        let early = file(ExportState::Done, 101.4, Some(100.0));
-        assert_eq!(file_status(&early, ExportState::Done), "-1.4s lead-in · 50.0 MB");
-        let exact = file(ExportState::Done, 101.4, Some(101.4));
-        assert_eq!(file_status(&exact, ExportState::Done), "50.0 MB");
-        let running = file(ExportState::Running, 101.4, Some(100.0));
-        assert_eq!(file_status(&running, ExportState::Running), "50%");
+    fn files_show_their_length_then_how_it_went() {
+        let status = |f: &ExportFile, job| file_status(f, job);
         let waiting = file(ExportState::Queued, 0.0, None);
-        assert_eq!(file_status(&waiting, ExportState::Running), "Queued");
-        assert_eq!(file_status(&waiting, ExportState::Failed), "Not exported");
+        assert_eq!(status(&waiting, None), "1:40");
+        assert_eq!(status(&waiting, Some(ExportState::Running)), "1:40");
+        assert_eq!(status(&waiting, Some(ExportState::Failed)), "Not exported");
+        let running = file(ExportState::Running, 101.4, Some(100.0));
+        assert_eq!(status(&running, Some(ExportState::Running)), "50%");
+        let early = file(ExportState::Done, 101.4, Some(100.2));
+        assert_eq!(status(&early, Some(ExportState::Done)), "-1.2s · 625 MB");
+        let exact = file(ExportState::Done, 101.4, Some(101.4));
+        assert_eq!(status(&exact, Some(ExportState::Done)), "625 MB");
+        assert_eq!(clip_name(&exact.name), "Game 1.mp4");
     }
 
     #[test]
-    fn summary_shows_time_left_only_while_running() {
+    fn progress_reads_percent_time_left_and_speed() {
         let mut job = ExportJob {
             id: "e".into(),
             state: ExportState::Running,
             output_dir: "/x".into(),
             mode: ExportMode::Fast,
             progress: 0.43,
-            speed: 1213.4,
-            eta_seconds: Some(18.0),
+            speed: 976.4,
+            eta_seconds: Some(12.2),
             elapsed_seconds: 4.0,
-            files: vec![
-                file(ExportState::Done, 0.0, None),
-                file(ExportState::Running, 0.0, None),
-            ],
+            files: Vec::new(),
             error: None,
         };
-        assert_eq!(job_summary(&job), "1 / 2 files · 43% · 1213x · 0:18 left");
-        job.state = ExportState::Done;
-        assert_eq!(job_summary(&job), "1 / 2 files · 1213x");
+        assert_eq!(job_progress(&job), "43% · 12s left · 976×");
+        job.eta_seconds = Some(130.0);
+        job.speed = 0.0;
+        assert_eq!(job_progress(&job), "43% · 2:10 left");
     }
 }

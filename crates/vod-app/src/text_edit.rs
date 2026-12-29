@@ -1,14 +1,15 @@
+//! Text fields: buffer, caret, selection and drawing.
+
 use gpui::{
-    App, Bounds, ClipboardItem, Context, FocusHandle, Focusable, FontWeight, KeyDownEvent,
-    Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, ScrollHandle,
-    ShapedLine, SharedString, TextAlign, TextRun, Window, canvas, div, fill, point, prelude::*, px,
+    App, Bounds, ClipboardItem, Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels,
+    Point, ShapedLine, SharedString, TextAlign, TextRun, canvas, div, fill, point, prelude::*, px,
     size,
 };
 use std::cell::RefCell;
 use std::ops::Range;
 use std::rc::Rc;
 
-use crate::theme::{Theme, with_alpha};
+use crate::theme::{Theme, Type, TypeExt, with_alpha};
 
 /// What a keystroke did to a `TextInput`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -314,29 +315,36 @@ impl TextInput {
             .collect()
     }
 
-    fn caret_line(&self) -> usize {
+    pub fn caret_line(&self) -> usize {
         self.value[..self.cursor].matches('\n').count()
     }
 
     /// Single-line contents with caret, selection and placeholder. A value wider than the field
     /// scrolls to keep the caret in view.
-    pub fn render_line(&self, t: &Theme, focused: bool, placeholder: &str) -> gpui::Div {
+    pub fn render_line(
+        &self,
+        t: &Theme,
+        typ: Type,
+        focused: bool,
+        placeholder: &str,
+    ) -> gpui::Div {
         self.layout.borrow_mut().clear();
-        self.line(t, focused, 0, self.value.clone(), placeholder)
+        self.line(t, typ, focused, 0, self.value.clone(), placeholder)
     }
 
     /// One row per line, for a scroller to hold as direct children.
-    fn render_lines(&self, t: &Theme, placeholder: &str) -> Vec<gpui::Div> {
+    pub fn render_lines(&self, t: &Theme, typ: Type, placeholder: &str) -> Vec<gpui::Div> {
         self.layout.borrow_mut().clear();
         self.lines()
             .into_iter()
-            .map(|(start, text)| self.line(t, true, start, text, placeholder))
+            .map(|(start, text)| self.line(t, typ, true, start, text, placeholder))
             .collect()
     }
 
     fn line(
         &self,
         t: &Theme,
+        typ: Type,
         focused: bool,
         start: usize,
         text: String,
@@ -357,16 +365,16 @@ impl TextInput {
         } else {
             text.into()
         };
-        let color = if empty { t.text_muted } else { t.text_primary };
+        let color = if empty { t.ink_2 } else { t.ink };
         let layout = Rc::clone(&self.layout);
 
         div()
             .w_full()
             .min_w_0()
             .flex_shrink_0()
-            .h(px(20.0))
+            .h(px(typ.line))
             .overflow_hidden()
-            .text_sm()
+            .typ(typ)
             .child(
                 canvas(
                     move |bounds, window, _| {
@@ -407,7 +415,7 @@ impl TextInput {
                             let tail = px(if newline { 5.0 } else { 0.0 });
                             window.paint_quad(fill(
                                 bar(x_at(a), x_at(b) - x_at(a) + tail),
-                                with_alpha(t.accent, 0.32),
+                                with_alpha(t.focus, 0.30),
                             ));
                         }
                         let origin = point(bounds.left() - scroll, bounds.top());
@@ -421,7 +429,7 @@ impl TextInput {
                         );
                         if let Some(at) = caret {
                             let x = if empty { bounds.left() } else { x_at(at) };
-                            window.paint_quad(fill(bar(x, px(1.5)), t.accent));
+                            window.paint_quad(fill(bar(x, px(1.5)), t.focus));
                         }
                         if !empty {
                             layout.borrow_mut().push(LineLayout {
@@ -440,217 +448,6 @@ impl TextInput {
 
 fn is_word(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
-}
-
-pub struct PromptSpec {
-    pub title: SharedString,
-    pub placeholder: SharedString,
-    pub action: SharedString,
-    pub initial: String,
-    pub multiline: bool,
-}
-
-type CommitFn = Box<dyn FnOnce(String, &mut Window, &mut App)>;
-type CancelFn = Box<dyn FnOnce(&mut Window, &mut App)>;
-
-/// Modal text prompt for renames, pasted set names and the Start.gg URL.
-pub struct InlinePrompt {
-    spec: PromptSpec,
-    input: TextInput,
-    theme: Theme,
-    focus_handle: FocusHandle,
-    scroll: ScrollHandle,
-    on_commit: Option<CommitFn>,
-    on_cancel: Option<CancelFn>,
-}
-
-impl InlinePrompt {
-    pub fn new(
-        mut spec: PromptSpec,
-        theme: Theme,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-        on_commit: impl FnOnce(String, &mut Window, &mut App) + 'static,
-        on_cancel: impl FnOnce(&mut Window, &mut App) + 'static,
-    ) -> Self {
-        let focus_handle = cx.focus_handle();
-        focus_handle.focus(window, cx);
-        let input = TextInput::new(std::mem::take(&mut spec.initial));
-        Self {
-            spec,
-            input,
-            theme,
-            focus_handle,
-            scroll: ScrollHandle::new(),
-            on_commit: Some(Box::new(on_commit)),
-            on_cancel: Some(Box::new(on_cancel)),
-        }
-    }
-
-    fn commit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(cb) = self.on_commit.take() {
-            cb(self.input.value().to_string(), window, cx);
-        }
-    }
-
-    fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(cb) = self.on_cancel.take() {
-            cb(window, cx);
-        }
-    }
-
-    fn on_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let ks = &ev.keystroke;
-        let cmd = ks.modifiers.platform || ks.modifiers.control;
-        match ks.key.as_str() {
-            "escape" => self.cancel(window, cx),
-            "enter" if self.spec.multiline && !cmd => self.input.insert("\n"),
-            "enter" if ev.is_held => {}
-            "enter" => self.commit(window, cx),
-            _ => {
-                let multiline = self.spec.multiline;
-                if !self.input.handle_key(ks, multiline, cx) {
-                    return;
-                }
-            }
-        }
-        if self.spec.multiline {
-            self.scroll.scroll_to_item(self.input.caret_line());
-        }
-        cx.notify();
-        cx.stop_propagation();
-    }
-}
-
-impl Focusable for InlinePrompt {
-    fn focus_handle(&self, _cx: &App) -> FocusHandle {
-        self.focus_handle.clone()
-    }
-}
-
-impl Render for InlinePrompt {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let t = self.theme;
-        let commit_hint = if cfg!(target_os = "macos") {
-            "Cmd+Enter"
-        } else {
-            "Ctrl+Enter"
-        };
-
-        let field = div()
-            .w_full()
-            .px_3()
-            .bg(t.bg_app)
-            .border_1()
-            .border_color(t.accent)
-            .rounded_lg();
-        let field = field
-            .id("prompt-text")
-            .cursor_text()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, ev: &MouseDownEvent, window, cx| {
-                    this.focus_handle.focus(window, cx);
-                    this.input.mouse_down(ev);
-                    cx.notify();
-                }),
-            )
-            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
-                if this.input.mouse_drag(ev) {
-                    cx.notify();
-                }
-            }));
-        let field = if self.spec.multiline {
-            field
-                .py_2()
-                .h(px(180.0))
-                .overflow_y_scroll()
-                .track_scroll(&self.scroll)
-                .flex()
-                .flex_col()
-                .children(self.input.render_lines(&t, &self.spec.placeholder))
-        } else {
-            field
-                .h(px(38.0))
-                .flex()
-                .items_center()
-                .child(self.input.render_line(&t, true, &self.spec.placeholder))
-        };
-
-        div()
-            .absolute()
-            .inset_0()
-            .occlude()
-            .bg(t.backdrop)
-            .flex()
-            .items_center()
-            .justify_center()
-            .track_focus(&self.focus_handle)
-            .on_key_down(cx.listener(Self::on_key_down))
-            .child(
-                div()
-                    .w(px(500.0))
-                    .bg(t.bg_panel)
-                    .border_1()
-                    .border_color(t.hairline_strong)
-                    .rounded_xl()
-                    .p_5()
-                    .flex()
-                    .flex_col()
-                    .gap_4()
-                    .shadow_lg()
-                    .child(
-                        div()
-                            .text_base()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(t.text_primary)
-                            .child(self.spec.title.clone()),
-                    )
-                    .child(field)
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .text_xs()
-                                    .text_color(t.text_muted)
-                                    .when(self.spec.multiline, |d| d.child(commit_hint)),
-                            )
-                            .child(
-                                div()
-                                    .id("prompt-cancel")
-                                    .px_3()
-                                    .py(px(5.0))
-                                    .rounded_lg()
-                                    .bg(t.bg_elevated)
-                                    .hover(|s| s.bg(t.bg_hover))
-                                    .text_sm()
-                                    .text_color(t.text_primary)
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, w, cx| this.cancel(w, cx)))
-                                    .child("Cancel"),
-                            )
-                            .child(
-                                div()
-                                    .id("prompt-save")
-                                    .px_4()
-                                    .py(px(5.0))
-                                    .rounded_lg()
-                                    .bg(t.accent_fill)
-                                    .hover(|s| s.bg(t.accent_fill_hover))
-                                    .text_sm()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(t.on_accent)
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, w, cx| this.commit(w, cx)))
-                                    .child(self.spec.action.clone()),
-                            ),
-                    ),
-            )
-    }
 }
 
 #[cfg(test)]

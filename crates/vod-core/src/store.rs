@@ -26,21 +26,14 @@ pub fn video_id(path: &Path) -> io::Result<String> {
     Ok(digest[..12].iter().map(|b| format!("{b:02x}")).collect())
 }
 
+/// Saved appearance choice. `System` follows the operating system.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub enum ThemeMode {
+pub enum Appearance {
     #[default]
-    Dark,
+    System,
     Light,
-}
-
-impl ThemeMode {
-    pub fn toggled(self) -> Self {
-        match self {
-            Self::Dark => Self::Light,
-            Self::Light => Self::Dark,
-        }
-    }
+    Dark,
 }
 
 #[derive(Clone, Debug)]
@@ -115,19 +108,23 @@ impl Store {
             .unwrap_or_default()
     }
 
-    /// Saved appearance, or the default when `prefs.json` is missing or unreadable.
-    pub fn load_theme(&self) -> ThemeMode {
+    /// Saved appearance, or `System` when `prefs.json` is missing or unreadable. The old `theme` key
+    /// is ignored: it was written before the app could follow the system.
+    pub fn load_appearance(&self) -> Appearance {
         self.load_prefs()
-            .remove("theme")
+            .remove("appearance")
             .and_then(|v| serde_json::from_value(v).ok())
             .unwrap_or_default()
     }
 
     /// Saves the appearance and leaves every other key in `prefs.json` as it was.
-    pub fn save_theme(&self, mode: ThemeMode) -> io::Result<()> {
+    pub fn save_appearance(&self, appearance: Appearance) -> io::Result<()> {
         let to_io = |e| io::Error::new(io::ErrorKind::Other, e);
         let mut prefs = self.load_prefs();
-        prefs.insert("theme".into(), serde_json::to_value(mode).map_err(to_io)?);
+        prefs.insert(
+            "appearance".into(),
+            serde_json::to_value(appearance).map_err(to_io)?,
+        );
         let json = serde_json::to_vec_pretty(&prefs).map_err(to_io)?;
         fs::create_dir_all(&self.root)?;
         let tmp = self.root.join("prefs.json.tmp");
@@ -190,27 +187,28 @@ mod tests {
     }
 
     #[test]
-    fn theme_defaults_to_dark_and_round_trips() {
-        let store = temp_store("theme");
-        assert_eq!(store.load_theme(), ThemeMode::Dark);
-        for mode in [ThemeMode::Light, ThemeMode::Dark, ThemeMode::Light] {
-            store.save_theme(mode).unwrap();
-            assert_eq!(store.load_theme(), mode);
+    fn appearance_follows_the_system_until_chosen() {
+        let store = temp_store("appearance");
+        assert_eq!(store.load_appearance(), Appearance::System);
+        for a in [Appearance::Light, Appearance::Dark, Appearance::System] {
+            store.save_appearance(a).unwrap();
+            assert_eq!(store.load_appearance(), a);
         }
         fs::remove_dir_all(store.root()).unwrap();
     }
 
     #[test]
-    fn unreadable_prefs_fall_back_and_other_keys_are_kept() {
+    fn old_or_unreadable_prefs_mean_system_and_other_keys_are_kept() {
         let store = temp_store("prefs");
         fs::create_dir_all(store.root()).unwrap();
-        fs::write(store.prefs_path(), b"{ not json").unwrap();
-        assert_eq!(store.load_theme(), ThemeMode::Dark);
+        for old in [&b"{ not json"[..], br#"{"theme":"dark"}"#, br#"{"appearance":"sepia"}"#] {
+            fs::write(store.prefs_path(), old).unwrap();
+            assert_eq!(store.load_appearance(), Appearance::System);
+        }
 
-        fs::write(store.prefs_path(), br#"{"theme":"sepia","volume":3}"#).unwrap();
-        assert_eq!(store.load_theme(), ThemeMode::Dark);
-        store.save_theme(ThemeMode::Light).unwrap();
-        assert_eq!(store.load_theme(), ThemeMode::Light);
+        fs::write(store.prefs_path(), br#"{"theme":"dark","volume":3}"#).unwrap();
+        store.save_appearance(Appearance::Light).unwrap();
+        assert_eq!(store.load_appearance(), Appearance::Light);
         assert_eq!(store.load_prefs()["volume"], 3);
         fs::remove_dir_all(store.root()).unwrap();
     }

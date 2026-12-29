@@ -55,6 +55,17 @@ pub struct StartGgBracket {
     pub sets: Vec<StartGgSet>,
 }
 
+impl StartGgBracket {
+    /// Tournament name to show. `None` for a link that does not carry one.
+    pub fn display_tournament(&self) -> Option<String> {
+        let name = self.tournament_name.trim();
+        (!name.is_empty() && name != UNKNOWN_TOURNAMENT).then(|| name.to_string())
+    }
+}
+
+/// Stands in for the name when a link has no tournament in it.
+const UNKNOWN_TOURNAMENT: &str = "Tournament";
+
 #[derive(Debug, Clone)]
 pub struct ParsedStartGgUrl {
     pub tournament_slug: Option<String>,
@@ -220,7 +231,7 @@ pub fn fetch_bracket(url: &str) -> Result<StartGgBracket, String> {
     let mut tournament_name = parsed
         .tournament_slug
         .clone()
-        .unwrap_or_else(|| "Tournament".into())
+        .unwrap_or_else(|| UNKNOWN_TOURNAMENT.into())
         .replace('-', " ");
     let mut event_name = parsed
         .event_slug

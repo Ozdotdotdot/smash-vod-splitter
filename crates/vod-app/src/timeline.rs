@@ -1,14 +1,16 @@
+//! The set ribbon over the whole VOD, and the zoomed strip around one cut.
+
 use gpui::{
-    App, BorderStyle, Bounds, FontWeight, IntoElement, MouseButton, MouseDownEvent, Pixels,
-    SharedString, TextAlign, TextRun, Window, canvas, div, fill, point, prelude::*, px, quad,
-    relative, size, transparent_black,
+    App, BorderStyle, Bounds, Hsla, IntoElement, MouseButton, MouseDownEvent, Pixels, SharedString,
+    TextAlign, TextRun, Window, canvas, div, fill, point, prelude::*, px, quad, relative, size,
+    transparent_black,
 };
 use std::cell::Cell;
 use std::rc::Rc;
 use vod_core::model::Selection;
-use vod_core::types::{Game, Signal, VodSet};
+use vod_core::types::{Game, Project};
 
-use crate::theme::{Theme, with_alpha};
+use crate::theme::{RIBBON_NUM, Theme, with_alpha};
 
 /// What the pointer grabbed on mouse-down. It keeps that until the button comes up, wherever the
 /// pointer goes, and nothing else (a file drag, another strip) can move the timelines meanwhile.
@@ -29,14 +31,107 @@ pub fn time_at(x: Pixels, strip: Bounds<Pixels>, (from, to): (f64, f64)) -> f64 
     from + rel as f64 * (to - from)
 }
 
-#[derive(Clone)]
-pub struct TimelineData {
-    pub duration: f64,
-    pub playhead: f64,
-    pub signal: Signal,
-    pub sets: Vec<VodSet>,
-    pub games: Vec<Game>,
-    pub selected: Option<Selection>,
+/// One set on the ribbon, or a game that belongs to none.
+struct Block {
+    start: f64,
+    end: f64,
+    number: Option<usize>,
+    color: Hsla,
+    selected: bool,
+    included: bool,
+    games: Vec<Tick>,
+}
+
+struct Tick {
+    start: f64,
+    end: f64,
+    flagged: bool,
+    selected: bool,
+    included: bool,
+}
+
+/// What the ribbon paints. Built from the project without copying it.
+pub struct Ribbon {
+    duration: f64,
+    playhead: f64,
+    blocks: Vec<Block>,
+}
+
+impl Ribbon {
+    pub fn new(t: &Theme, p: &Project, selected: Option<&Selection>, playhead: f64) -> Self {
+        let tick = |g: &Game| Tick {
+            start: g.start,
+            end: g.end,
+            flagged: g.needs_check(),
+            selected: matches!(selected, Some(Selection::Game(id)) if id == &g.id),
+            included: g.included,
+        };
+        let sets = p.sets.iter().enumerate().map(|(i, s)| {
+            let members = p.games.iter().filter(|g| g.set_id.as_ref() == Some(&s.id));
+            let games: Vec<Tick> = members.map(tick).collect();
+            Block {
+                start: s.start,
+                end: s.end,
+                number: Some(i + 1),
+                color: t.set_color(i),
+                selected: matches!(selected, Some(Selection::Set(id)) if id == &s.id)
+                    || games.iter().any(|g| g.selected),
+                included: s.included,
+                games,
+            }
+        });
+        let loose = p.games.iter().filter(|g| g.set_id.is_none()).map(|g| {
+            let g = tick(g);
+            Block {
+                start: g.start,
+                end: g.end,
+                number: None,
+                color: t.ink_2,
+                selected: g.selected,
+                included: g.included,
+                games: vec![g],
+            }
+        });
+        Self {
+            duration: p.media.duration.max(1.0),
+            playhead,
+            blocks: sets.chain(loose).collect(),
+        }
+    }
+}
+
+/// What a press at `at` selects: a single click inside the active set only seeks (preserving what
+/// you are trimming); clicking another set selects it; a double-click inside the active set drills
+/// into the game under the pointer.
+pub fn ribbon_hit(
+    p: &Project,
+    selected: Option<&Selection>,
+    at: f64,
+    click_count: usize,
+) -> Option<Selection> {
+    let game = p.games.iter().find(|g| (g.start..=g.end).contains(&at));
+    let game_sel = |g: &Game| Selection::Game(g.id.clone());
+    let set = p.sets.iter().find(|s| (s.start..=s.end).contains(&at));
+    let Some(set) = set else {
+        return game.map(game_sel);
+    };
+    let current = match selected {
+        Some(Selection::Set(id)) => Some(id),
+        Some(Selection::Game(id)) => {
+            let g = p.games.iter().find(|g| &g.id == id);
+            g.and_then(|g| g.set_id.as_ref())
+        }
+        None => None,
+    };
+    if current == Some(&set.id) {
+        if click_count >= 2 {
+            return game
+                .filter(|g| g.set_id.as_ref() == Some(&set.id))
+                .map(game_sel);
+        }
+        return None;
+    }
+    Some(Selection::Set(set.id.clone()))
 }
 
 fn rect(x: f32, y: f32, w: f32, h: f32) -> Bounds<Pixels> {
@@ -44,53 +139,25 @@ fn rect(x: f32, y: f32, w: f32, h: f32) -> Bounds<Pixels> {
 }
 
 /// Playhead with a thin halo, so it stays visible over blocks of any colour.
-fn paint_playhead(window: &mut Window, t: &Theme, x: f32, oy: f32, bh: f32) {
-    window.paint_quad(fill(rect(x - 2.0, oy, 4.0, bh), with_alpha(t.bg_app, 0.55)));
-    window.paint_quad(fill(rect(x - 1.0, oy, 2.0, bh), t.playhead));
-    window.paint_quad(fill(rect(x - 4.0, oy, 8.0, 5.0), t.playhead).corner_radii(px(2.0)));
+fn paint_playhead(window: &mut Window, t: &Theme, x: f32, strip: Bounds<Pixels>) {
+    let (left, top) = (f32::from(strip.left()), f32::from(strip.top()));
+    let h = f32::from(strip.size.height);
+    let x = (x - 0.75).clamp(left, (f32::from(strip.right()) - 1.5).max(left));
+    window.paint_quad(fill(rect(x - 1.0, top, 3.5, h), with_alpha(t.canvas, 0.7)));
+    window.paint_quad(fill(rect(x, top, 1.5, h), t.ink));
 }
 
-/// Seconds between tick marks: the smallest round step giving at most `max_ticks` over `span`.
-fn tick_step(span: f64, max_ticks: f64) -> f64 {
-    const STEPS: [f64; 11] = [
-        1.0, 5.0, 10.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0, 1800.0, 3600.0,
-    ];
-    STEPS
-        .into_iter()
-        .find(|s| span / s <= max_ticks)
-        .unwrap_or(3600.0 * (span / 3600.0 / max_ticks).ceil())
-}
-
-fn paint_ticks(
-    window: &mut Window,
-    t: &Theme,
-    (from, to): (f64, f64),
-    y: f32,
-    h: f32,
-    max_ticks: f64,
-    t_to_x: impl Fn(f64) -> f32,
-) {
-    let step = tick_step(to - from, max_ticks);
-    let mut at = (from / step).ceil() * step;
-    while at < to {
-        if at > from {
-            window.paint_quad(fill(rect(t_to_x(at), y, 1.0, h), t.hairline_strong));
-        }
-        at += step;
-    }
-}
-
-/// Set number centred over its bar. Left out when the set is too narrow for it.
+/// Set number at the left edge of its block. Returns how much room it took.
 fn paint_set_number(
     window: &mut Window,
     cx: &mut App,
     number: usize,
-    (x, y, w): (f32, f32, f32),
-    color: gpui::Hsla,
-) {
+    (x, y, room): (f32, f32, f32),
+    color: Hsla,
+) -> f32 {
     let text: SharedString = number.to_string().into();
     let mut font = window.text_style().font();
-    font.weight = FontWeight::SEMIBOLD;
+    font.weight = RIBBON_NUM.weight;
     let run = TextRun {
         len: text.len(),
         font,
@@ -101,155 +168,116 @@ fn paint_set_number(
     };
     let line = window
         .text_system()
-        .shape_line(text, px(10.0), &[run], None);
-    let text_w = f32::from(line.width());
-    if text_w <= w {
-        let at = point(px(x + (w - text_w) / 2.0), px(y));
-        let _ = line.paint(at, px(12.0), TextAlign::Left, None, window, cx);
+        .shape_line(text, px(RIBBON_NUM.size), &[run], None);
+    let width = f32::from(line.width());
+    if width > room {
+        return 0.0;
     }
+    let at = point(px(x), px(y));
+    let _ = line.paint(at, px(RIBBON_NUM.line), TextAlign::Left, None, window, cx);
+    width
 }
 
-/// Whole-VOD strip: scan signal, set bars, game blocks and a scrubbable playhead.
-pub fn render_overview_timeline(
+const RIBBON_H: f32 = 52.0;
+/// Clear of the playhead, which rests on the start of the selected set.
+const NUMBER_X: f32 = 4.0;
+const NUMBER_Y: f32 = 3.0;
+const BLOCK_Y: f32 = 19.0;
+const BLOCK_H: f32 = 28.0;
+const DOT: f32 = 5.0;
+
+/// Every set of the VOD as a flat colour block, with a scrubbable playhead.
+pub fn render_ribbon(
     theme: &Theme,
-    data: TimelineData,
+    data: Ribbon,
     bounds_ref: Rc<Cell<Bounds<Pixels>>>,
-    on_grab: impl Fn(Pixels, &mut App) + 'static,
+    on_grab: impl Fn(Pixels, usize, &mut App) + 'static,
 ) -> impl IntoElement {
     let t = *theme;
-    let dur = data.duration.max(1.0);
-
     div()
-        .id("overview-timeline")
+        .id("ribbon")
         .w_full()
         .flex_shrink_0()
-        .h(px(68.0))
-        .bg(t.bg_tile)
-        .border_1()
+        .h(px(RIBBON_H))
+        .border_b_1()
         .border_color(t.hairline)
-        .rounded_lg()
         .overflow_hidden()
         .cursor_pointer()
         .on_mouse_down(MouseButton::Left, move |ev: &MouseDownEvent, _, cx| {
-            on_grab(ev.position.x, cx);
+            on_grab(ev.position.x, ev.click_count, cx);
         })
         .child(
             canvas(
-                move |bounds, _window, _cx| {
-                    bounds_ref.set(bounds);
-                    bounds
-                },
-                move |bounds, _, window, cx| {
-                    let ox = f32::from(bounds.origin.x);
-                    let oy = f32::from(bounds.origin.y);
-                    let bw = f32::from(bounds.size.width).max(1.0);
-                    let bh = f32::from(bounds.size.height).max(1.0);
-                    let t_to_x = |at: f64| -> f32 { ox + ((at / dur).clamp(0.0, 1.0) as f32) * bw };
-
-                    // 1. Scan signal along the bottom
-                    if !data.signal.values.is_empty() && data.signal.step > 0.0 {
-                        let sig_h = 8.0f32;
-                        let sig_y = oy + bh - sig_h - 2.0;
-                        let n = data.signal.values.len();
-                        let stride = (n / (bw as usize).max(1)).max(1);
-                        for i in (0..n).step_by(stride) {
-                            let peak = data.signal.values[i..(i + stride).min(n)]
-                                .iter()
-                                .copied()
-                                .fold(0.0f32, f32::max);
-                            if peak <= 0.05 {
-                                continue;
-                            }
-                            let x0 = t_to_x(i as f64 * data.signal.step);
-                            let x1 = t_to_x((i + stride) as f64 * data.signal.step);
-                            let h = (peak * sig_h).clamp(2.0, sig_h);
-                            window.paint_quad(fill(
-                                rect(x0, sig_y + (sig_h - h), (x1 - x0).max(1.0), h),
-                                with_alpha(t.text_secondary, 0.38 * peak.min(1.0)),
-                            ));
-                        }
-                    }
-
-                    // 2. Set numbers and bars along the top
-                    for (idx, s) in data.sets.iter().enumerate() {
-                        let x0 = t_to_x(s.start);
-                        let w = (t_to_x(s.end) - x0 - 1.0).max(2.0);
-                        let is_sel =
-                            matches!(&data.selected, Some(Selection::Set(id)) if id == &s.id);
-                        let alpha = if s.included { 1.0 } else { 0.25 };
-                        let (y, h) = if is_sel { (14.0, 5.0) } else { (15.0, 3.0) };
-                        let color = if is_sel { t.text_primary } else { t.text_secondary };
-                        paint_set_number(window, cx, idx + 1, (x0, oy + 2.0, w), color);
-                        window.paint_quad(
-                            fill(
-                                rect(x0, oy + y, w, h),
-                                with_alpha(t.set_color(idx), alpha),
-                            )
-                            .corner_radii(px(h / 2.0)),
-                        );
-                    }
-
-                    // 3. Game blocks. One pixel is held back on the right so neighbours never fuse.
-                    let block_y = oy + 22.0;
-                    let block_h = 24.0;
-                    let mut selected_block = None;
-                    for g in &data.games {
-                        let x0 = t_to_x(g.start);
-                        let w = (t_to_x(g.end) - x0 - 1.0).max(2.0);
-                        let color = g
-                            .set_id
-                            .as_deref()
-                            .and_then(|sid| data.sets.iter().position(|s| s.id == sid))
-                            .map(|i| t.set_color(i))
-                            .unwrap_or(t.text_muted);
-                        let is_sel = match &data.selected {
-                            Some(Selection::Game(id)) => id == &g.id,
-                            Some(Selection::Set(id)) => g.set_id.as_ref() == Some(id),
-                            None => false,
-                        };
-                        let alpha = if !g.included {
-                            0.18
-                        } else if is_sel {
-                            1.0
-                        } else {
-                            0.68
-                        };
-                        window.paint_quad(
-                            fill(rect(x0, block_y, w, block_h), with_alpha(color, alpha))
-                                .corner_radii(px(2.0)),
-                        );
-                        if g.needs_check() {
-                            // Outlined, so it does not read as part of an orange set.
-                            window.paint_quad(quad(
-                                rect(x0, block_y + block_h + 4.0, w.max(4.0), 5.0),
-                                px(2.0),
-                                t.warn,
-                                px(1.0),
-                                t.text_primary,
-                                BorderStyle::default(),
-                            ));
-                        }
-                        if is_sel && matches!(data.selected, Some(Selection::Game(_))) {
-                            selected_block = Some((x0, w));
-                        }
-                    }
-                    if let Some((x0, w)) = selected_block {
-                        window.paint_quad(quad(
-                            rect(x0 - 3.0, block_y - 3.0, w + 6.0, block_h + 6.0),
-                            px(4.0),
-                            transparent_black(),
-                            px(2.0),
-                            t.text_primary,
-                            BorderStyle::default(),
-                        ));
-                    }
-
-                    // 4. Playhead
-                    paint_playhead(window, &t, t_to_x(data.playhead), oy, bh);
-                },
+                move |bounds, _, _| bounds_ref.set(bounds),
+                move |bounds, _, window, cx| paint_ribbon(window, cx, &t, &data, bounds),
             )
             .size_full(),
         )
+}
+
+fn paint_ribbon(
+    window: &mut Window,
+    cx: &mut App,
+    t: &Theme,
+    data: &Ribbon,
+    bounds: Bounds<Pixels>,
+) {
+    let (ox, oy) = (f32::from(bounds.origin.x), f32::from(bounds.origin.y));
+    let bw = f32::from(bounds.size.width).max(1.0);
+    let x_of = |at: f64| ox + ((at / data.duration).clamp(0.0, 1.0) as f32) * bw;
+    let y = oy + BLOCK_Y;
+    let outline = |b: Bounds<Pixels>, color: Hsla| {
+        let style = BorderStyle::default();
+        quad(b, px(2.0), transparent_black(), px(1.0), color, style)
+    };
+
+    // Dead time
+    window.paint_quad(fill(rect(ox, y + BLOCK_H / 2.0, bw, 1.0), t.hairline_strong));
+
+    for b in &data.blocks {
+        let x0 = x_of(b.start);
+        // One pixel is held back on the right so neighbours never fuse.
+        let w = (x_of(b.end) - x0 - 1.0).max(2.0);
+        let alpha = if b.selected { 1.0 } else { 0.55 };
+        let block = rect(x0, y, w, BLOCK_H);
+        // Covers the baseline, which would show through a translucent or outlined block.
+        window.paint_quad(fill(block, t.canvas).corner_radii(px(2.0)));
+        if b.included {
+            window.paint_quad(fill(block, with_alpha(b.color, alpha)).corner_radii(px(2.0)));
+        } else {
+            window.paint_quad(outline(block, with_alpha(b.color, alpha)));
+        }
+
+        let mut taken = 0.0;
+        if let Some(n) = b.number {
+            let color = if b.selected { t.ink } else { t.ink_2 };
+            taken = paint_set_number(window, cx, n, (x0 + NUMBER_X, oy + NUMBER_Y, w), color);
+        }
+        for (i, g) in b.games.iter().enumerate() {
+            let (g0, g1) = (x_of(g.start), x_of(g.end));
+            if i > 0 {
+                let line = if b.included { t.canvas } else { with_alpha(b.color, alpha) };
+                window.paint_quad(fill(rect(g0.round(), y, 1.0, BLOCK_H), line));
+            }
+            if b.included && !g.included {
+                let hole = rect(g0 + 1.0, y, (g1 - g0 - 1.0).max(2.0), BLOCK_H);
+                window.paint_quad(fill(hole, t.canvas));
+                window.paint_quad(outline(hole, with_alpha(b.color, alpha)));
+            }
+            if g.flagged {
+                // Beside the number when the first game is too short to centre over.
+                let least = if i == 0 && taken > 0.0 { x0 + NUMBER_X + taken + 4.0 } else { ox };
+                let x = ((g0 + g1 - DOT) / 2.0).max(least).min(ox + bw - DOT);
+                let at = rect(x, oy + NUMBER_Y + 6.0, DOT, DOT);
+                window.paint_quad(fill(at, t.warn_dot).corner_radii(px(DOT / 2.0)));
+            }
+            if g.selected {
+                let under = rect(g0 + 1.0, y + BLOCK_H + 1.0, (g1 - g0 - 1.0).max(3.0), 2.0);
+                window.paint_quad(fill(under, t.ink));
+            }
+        }
+    }
+    paint_playhead(window, t, x_of(data.playhead), bounds);
 }
 
 #[derive(Clone, Copy)]
@@ -309,11 +337,8 @@ pub fn render_zoomed_timeline(
         .id("zoomed-timeline")
         .w_full()
         .flex_shrink_0()
-        .h(px(34.0))
-        .bg(t.bg_tile)
-        .border_1()
-        .border_color(t.hairline)
-        .rounded_lg()
+        .h(px(28.0))
+        .bg(t.row_hover)
         .overflow_hidden()
         .relative()
         .cursor_pointer()
@@ -322,49 +347,27 @@ pub fn render_zoomed_timeline(
         })
         .child(
             canvas(
-                move |bounds, _window, _cx| {
-                    bounds_ref.set(bounds);
-                    bounds
-                },
-                move |bounds, _, window, _cx| {
-                    let ox = f32::from(bounds.origin.x);
-                    let oy = f32::from(bounds.origin.y);
+                move |bounds, _, _| bounds_ref.set(bounds),
+                move |bounds, _, window, _| {
+                    let (ox, oy) = (f32::from(bounds.origin.x), f32::from(bounds.origin.y));
                     let bw = f32::from(bounds.size.width).max(1.0);
                     let bh = f32::from(bounds.size.height).max(1.0);
-                    let t_to_x = |at: f64| -> f32 {
+                    let x_of = |at: f64| {
                         ox + (((at - win_start) / span).clamp(0.0, 1.0) as f32) * bw
                     };
 
-                    let cx0 = t_to_x(cut_start);
-                    let cx1 = t_to_x(cut_end);
-                    window.paint_quad(fill(
-                        rect(cx0, oy, (cx1 - cx0).max(2.0), bh),
-                        t.accent_soft,
-                    ));
-                    paint_ticks(
-                        window,
-                        &t,
-                        (win_start, win_end),
-                        oy + bh - 7.0,
-                        7.0,
-                        40.0,
-                        t_to_x,
-                    );
+                    let (x0, x1) = (x_of(cut_start), x_of(cut_end));
+                    let kept = rect(x0, oy, (x1 - x0).max(2.0), bh);
+                    window.paint_quad(fill(kept, t.row_selected));
 
                     // The handles sit just outside the kept range and are clamped into the strip.
-                    let start_x = (cx0 - HANDLE_W).max(ox);
-                    let end_x = cx1.min(ox + bw - HANDLE_W);
-                    window.paint_quad(
-                        fill(rect(start_x, oy + 2.0, HANDLE_W, bh - 4.0), t.ok)
-                            .corner_radii(px(2.0)),
-                    );
-                    window.paint_quad(
-                        fill(rect(end_x, oy + 2.0, HANDLE_W, bh - 4.0), t.warn)
-                            .corner_radii(px(2.0)),
-                    );
+                    let start_x = (x0 - HANDLE_W).max(ox);
+                    let end_x = x1.min(ox + bw - HANDLE_W);
+                    window.paint_quad(fill(rect(start_x, oy, HANDLE_W, bh), t.ok));
+                    window.paint_quad(fill(rect(end_x, oy, HANDLE_W, bh), t.warn_dot));
 
-                    if playhead >= win_start && playhead <= win_end {
-                        paint_playhead(window, &t, t_to_x(playhead), oy, bh);
+                    if (win_start..=win_end).contains(&playhead) {
+                        paint_playhead(window, &t, x_of(playhead), bounds);
                     }
                 },
             )
@@ -377,6 +380,7 @@ pub fn render_zoomed_timeline(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::project;
 
     #[test]
     fn pointer_maps_to_time_and_stops_at_the_strip() {
@@ -388,12 +392,40 @@ mod tests {
         assert_eq!(time_at(px(4000.0), strip, win), 90.0);
     }
 
+    /// `project` has set s1 with g1 0..100 and g2 120..200, and set s2 with g3 300..400.
     #[test]
-    fn tick_step_stays_within_the_limit() {
-        for span in [5.0, 61.0, 300.0, 9360.0, 400_000.0] {
-            let step = tick_step(span, 40.0);
-            assert!(step >= 1.0 && span / step <= 40.0, "{span} -> {step}");
-        }
-        assert_eq!(tick_step(300.0, 40.0), 10.0);
+    fn a_ribbon_press_takes_the_set_then_double_click_takes_its_games() {
+        let p = project();
+        let (set, game) = (
+            |id: &str| Some(Selection::Set(id.into())),
+            |id: &str| Some(Selection::Game(id.into())),
+        );
+        assert_eq!(ribbon_hit(&p, None, 50.0, 1), set("s1"));
+        assert_eq!(ribbon_hit(&p, set("s2").as_ref(), 50.0, 1), set("s1"));
+        assert_eq!(
+            ribbon_hit(&p, set("s1").as_ref(), 50.0, 1),
+            None,
+            "single click inside the active set only seeks"
+        );
+        assert_eq!(ribbon_hit(&p, set("s1").as_ref(), 50.0, 2), game("g1"));
+        assert_eq!(ribbon_hit(&p, game("g1").as_ref(), 150.0, 1), None);
+        assert_eq!(ribbon_hit(&p, game("g1").as_ref(), 150.0, 2), game("g2"));
+        assert_eq!(
+            ribbon_hit(&p, game("g1").as_ref(), 110.0, 2),
+            None,
+            "between games"
+        );
+        assert_eq!(ribbon_hit(&p, game("g1").as_ref(), 350.0, 1), set("s2"));
+        assert_eq!(ribbon_hit(&p, set("s1").as_ref(), 250.0, 1), None, "dead time");
+    }
+
+    #[test]
+    fn the_ribbon_marks_the_set_of_a_selected_game() {
+        let p = project();
+        let sel = Selection::Game("g2".into());
+        let r = Ribbon::new(&Theme::dark(), &p, Some(&sel), 0.0);
+        let on: Vec<bool> = r.blocks.iter().map(|b| b.selected).collect();
+        assert_eq!(on, [true, false]);
+        assert!(r.blocks[0].games[1].selected && !r.blocks[0].games[0].selected);
     }
 }

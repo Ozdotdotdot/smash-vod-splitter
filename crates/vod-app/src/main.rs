@@ -2,24 +2,28 @@
 
 mod editor;
 mod export_view;
+mod icons;
 mod image_util;
+mod labels;
 mod menus;
+mod popover;
 mod sidebar;
 mod text_edit;
 mod theme;
 mod timeline;
+#[cfg(test)]
+mod ui_tests;
 mod welcome;
 mod widgets;
 
 use gpui::{
-    App, Bounds, Context, DispatchPhase, Entity, ExternalPaths, FocusHandle, Focusable,
-    KeyDownEvent, MouseButton, MouseMoveEvent, MouseUpEvent, PathPromptOptions, Pixels,
-    PlatformInput, ScrollHandle, WeakEntity, Window, WindowBounds, WindowOptions, canvas, div,
-    point, prelude::*, px, size,
+    App, Bounds, Context, DispatchPhase, ExternalPaths, FocusHandle, Focusable, KeyDownEvent,
+    MouseButton, MouseMoveEvent, MouseUpEvent, PathPromptOptions, Pixels, PlatformInput,
+    ScrollHandle, Subscription, WeakEntity, Window, WindowAppearance, WindowBounds, WindowOptions,
+    canvas, div, point, prelude::*, px, size,
 };
 use gpui_platform::application;
 use std::cell::Cell;
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -33,16 +37,18 @@ use vod_core::ocr::read_game_players;
 use vod_core::player::VideoPlayer;
 use vod_core::scan::{ScanResult, scan_video};
 use vod_core::startgg::{align_games_to_bracket, apply_aligned_sets, fetch_bracket};
-use vod_core::store::{Store, video_id};
+use vod_core::store::{Appearance, Store, video_id};
 use vod_core::types::{
     BgraFrame, ExportFile, ExportJob, ExportState, Game, Media, Project, RecentItem, ScanProgress,
     VodSet,
 };
 
 use crate::image_util::{TexturePool, bgra_to_render_image};
-use crate::text_edit::{InlinePrompt, PromptSpec, TextInput};
-use crate::theme::{Theme, ThemeMode};
-use crate::timeline::{TimelineDrag, time_at};
+use crate::popover::{Field, Popover};
+use crate::text_edit::TextInput;
+use crate::theme::{ROW, Theme, ThemeMode, TypeExt};
+use crate::timeline::{TimelineDrag, ribbon_hit, time_at};
+use crate::widgets::Anchor;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ExportScope {
@@ -66,16 +72,18 @@ struct EdgeBatchResult {
 struct ExportPlan {
     files: Result<Vec<ExportFile>, String>,
     bytes: u64,
-    folder_exists: bool,
 }
 
-struct ThumbResult {
-    key: String,
-    frame: BgraFrame,
+/// A finished match.
+#[derive(Clone)]
+struct Matched {
+    url: String,
+    tournament: Option<String>,
+    games: Vec<Game>,
+    sets: Vec<VodSet>,
 }
 
-/// URL, regrouped games and named sets.
-type StartGgOutcome = Result<(String, Vec<Game>, Vec<VodSet>), String>;
+type StartGgOutcome = Result<Matched, String>;
 
 enum StartGgTask {
     Running,
@@ -104,9 +112,15 @@ const STATUS_TTL: Duration = Duration::from_secs(8);
 
 struct VodSplitterApp {
     focus_handle: FocusHandle,
-    theme_mode: ThemeMode,
+    appearance: Appearance,
+    /// The system's own setting, as last seen.
+    os_mode: ThemeMode,
+    /// Latest click on the toggle that handed the appearance back to the system, and what it was
+    /// meant to look like.
+    toggled: Option<(Instant, ThemeMode)>,
+    /// Keeps following the system for as long as the app is open.
+    _appearance_changes: Subscription,
     ff: Result<Ffmpeg, String>,
-    hw_encoder: String,
     store: Store,
     recents: Vec<RecentItem>,
 
@@ -134,20 +148,37 @@ struct VodSplitterApp {
     onboarding_video: Option<PathBuf>,
     onboarding_size: u64,
     onboarding_url: TextInput,
-    onboarding_url_focused: bool,
-    /// The button went down in the focused field, so moving it selects text.
-    onboarding_url_dragging: bool,
+
+    // Text fields
+    active_field: Option<Field>,
+    /// The button went down in this focused field, so moving it selects text.
+    field_dragging: Option<Field>,
+    rename_input: TextInput,
+    rename_target: Option<Selection>,
+    startgg_input: TextInput,
+    names_input: TextInput,
+    names_scroll: ScrollHandle,
+    /// Set that the first pasted name goes to.
+    names_from: String,
+
+    // Popovers, and what each hangs off
+    popover: Option<Popover>,
+    startgg_anchor: Anchor,
+    more_anchor: Anchor,
+    item_anchor: Anchor,
 
     // Active scan state
     scanning_path: Option<PathBuf>,
     scan_cancel: Option<Arc<AtomicBool>>,
     scan_shared: Option<Arc<Mutex<ScanStatus>>>,
     scan_progress: Option<ScanProgress>,
-    confirm_rescan: bool,
     /// The project being rescanned, to go back to when the scan is cancelled or fails.
     rescan_from: Option<(EditorModel, Option<Selection>)>,
 
-    // Edge filmstrip state (a frame step either side of each cut)
+    // Trim drawer: a zoomed strip, and frames a step either side of each cut
+    trim_open: bool,
+    /// Opened by selecting something flagged, so it closes again when that is left.
+    trim_auto_opened: bool,
     edge_spacing_s: f64,
     edge_gen: u64,
     edge_cancel: Arc<AtomicBool>,
@@ -156,12 +187,7 @@ struct VodSplitterApp {
     edge_loading: bool,
     edge_pending: Arc<Mutex<Option<EdgeBatchResult>>>,
 
-    // Background game thumbnail queue
-    thumb_queue: Arc<Mutex<Vec<ThumbResult>>>,
-    thumb_cancel: Arc<AtomicBool>,
-    thumbs_requested: HashSet<String>,
-
-    // Export modal state
+    // Export sheet state
     export_open: bool,
     export_scope: ExportScope,
     export_cancel: Option<Arc<AtomicBool>>,
@@ -175,14 +201,11 @@ struct VodSplitterApp {
     /// The export has not been looked at since it ended, so the top bar still offers it.
     export_unseen: bool,
 
-    // Sidebar shows only items that need review
-    sidebar_review_only: bool,
+    /// The right pane is on its "Needs a look" tab.
+    pane_review: bool,
     sidebar_scroll: ScrollHandle,
     /// Set until the selected row has been scrolled into view.
     sidebar_reveal: Rc<Cell<bool>>,
-
-    // Inline prompt overlay (rename / paste set names / start.gg URL)
-    prompt: Option<Entity<InlinePrompt>>,
 
     // Background Start.gg sync + OCR task
     startgg_task: Option<Arc<Mutex<StartGgTask>>>,
@@ -198,6 +221,7 @@ impl VodSplitterApp {
     fn new(
         window: &mut Window,
         cx: &mut Context<Self>,
+        store: Store,
         initial_file: Option<PathBuf>,
         open_requests: OpenRequests,
     ) -> Self {
@@ -205,20 +229,22 @@ impl VodSplitterApp {
         focus_handle.focus(window, cx);
 
         let ff = Ffmpeg::find().map_err(|e| e.to_string());
-        let hw_encoder = ff
-            .as_ref()
-            .map(|f| f.hw_encoder().to_string())
-            .unwrap_or_else(|_| "none".to_string());
-        let store = Store::open_default();
         let recents = store.list_recents();
-        let theme_mode = store.load_theme();
-        widgets::sync_window_appearance(theme_mode, cx);
+        let appearance = store.load_appearance();
+        // Read before the app's own choice is applied, which hides the system's on macOS.
+        let os_mode = ThemeMode::from(window.appearance());
+        apply_window_appearance(appearance, cx);
+        let appearance_changes = cx.observe_window_appearance(window, |app, window, cx| {
+            app.on_system_appearance(window.appearance(), cx);
+        });
 
         let mut app = Self {
             focus_handle,
-            theme_mode,
+            appearance,
+            os_mode,
+            toggled: None,
+            _appearance_changes: appearance_changes,
             ff,
-            hw_encoder,
             store,
             recents,
             model: None,
@@ -238,25 +264,33 @@ impl VodSplitterApp {
             onboarding_video: None,
             onboarding_size: 0,
             onboarding_url: TextInput::default(),
-            onboarding_url_focused: false,
-            onboarding_url_dragging: false,
+            active_field: None,
+            field_dragging: None,
+            rename_input: TextInput::default(),
+            rename_target: None,
+            startgg_input: TextInput::default(),
+            names_input: TextInput::default(),
+            names_scroll: ScrollHandle::new(),
+            names_from: String::new(),
+            popover: None,
+            startgg_anchor: Anchor::default(),
+            more_anchor: Anchor::default(),
+            item_anchor: Anchor::default(),
             scanning_path: None,
             scan_cancel: None,
             scan_shared: None,
             scan_progress: None,
-            confirm_rescan: false,
             rescan_from: None,
+            trim_open: false,
+            trim_auto_opened: false,
             edge_spacing_s: 0.5,
             edge_gen: 0,
             edge_cancel: Arc::new(AtomicBool::new(false)),
             edge_times: Vec::new(),
             edge_loading: false,
             edge_pending: Arc::new(Mutex::new(None)),
-            thumb_queue: Arc::new(Mutex::new(Vec::new())),
-            thumb_cancel: Arc::new(AtomicBool::new(false)),
-            thumbs_requested: HashSet::new(),
             export_open: false,
-            export_scope: ExportScope::SetsAndGames,
+            export_scope: ExportScope::SetsOnly,
             export_cancel: None,
             export_shared: None,
             export_job: None,
@@ -265,17 +299,16 @@ impl VodSplitterApp {
             export_project_id: None,
             export_source: String::new(),
             export_unseen: false,
-            sidebar_review_only: false,
+            pane_review: false,
             sidebar_scroll: ScrollHandle::new(),
             sidebar_reveal: Rc::new(Cell::new(false)),
-            prompt: None,
             startgg_task: None,
             startgg_snapshot: Vec::new(),
             pending_startgg_url: None,
             status: None,
         };
 
-        // 60 Hz UI pump synchronizing player BGRA frames, scan progress, edge strips, thumbnails & exports.
+        // 60 Hz UI pump for player frames, scan progress, edge frames and exports.
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
@@ -299,18 +332,54 @@ impl VodSplitterApp {
         app
     }
 
-    fn theme(&self) -> Theme {
-        Theme::for_mode(self.theme_mode)
+    fn mode(&self) -> ThemeMode {
+        match self.appearance {
+            Appearance::System => self.os_mode,
+            Appearance::Light => ThemeMode::Light,
+            Appearance::Dark => ThemeMode::Dark,
+        }
     }
 
-    fn set_theme(&mut self, mode: ThemeMode, cx: &mut Context<Self>) {
-        if self.theme_mode == mode {
+    fn theme(&self) -> Theme {
+        Theme::for_mode(self.mode())
+    }
+
+    fn toggle_theme(&mut self, cx: &mut Context<Self>) {
+        let target = self.mode().toggled();
+        if cfg!(target_os = "macos") && self.appearance != Appearance::System {
+            // Clear any active override first so macOS reports the true current OS appearance,
+            // even if Auto mode switched while we were overridden.
+            cx.set_window_appearance(None);
+            self.os_mode = cx.window_appearance().into();
+        }
+        let choice = appearance_for(target, self.os_mode);
+        self.toggled = (choice == Appearance::System).then(|| (Instant::now(), target));
+        self.set_appearance(choice, cx);
+    }
+
+    fn set_appearance(&mut self, appearance: Appearance, cx: &mut Context<Self>) {
+        self.appearance = appearance;
+        apply_window_appearance(appearance, cx);
+        if let Err(e) = self.store.save_appearance(appearance) {
+            self.set_status(Tone::Error, format!("Could not save appearance: {e}"));
+        }
+        cx.notify();
+    }
+
+    fn on_system_appearance(&mut self, now: WindowAppearance, cx: &mut Context<Self>) {
+        // While the app forces its own appearance on macOS, the window only reports that one.
+        if self.appearance != Appearance::System && cfg!(target_os = "macos") {
             return;
         }
-        self.theme_mode = mode;
-        widgets::sync_window_appearance(mode, cx);
-        if let Err(e) = self.store.save_theme(mode) {
-            self.set_status(Tone::Error, format!("Could not save appearance: {e}"));
+        self.os_mode = now.into();
+        // So a system setting that changed meanwhile only shows once the app follows it again. The
+        // click still has to do what its icon said.
+        let missed = self
+            .toggled
+            .take()
+            .filter(|(at, target)| *target != self.os_mode && at.elapsed() < Duration::from_secs(1));
+        if let Some((_, target)) = missed.filter(|_| self.appearance == Appearance::System) {
+            self.set_appearance(appearance_for(target, self.os_mode), cx);
         }
         cx.notify();
     }
@@ -409,19 +478,7 @@ impl VodSplitterApp {
             }
         }
 
-        // 4. Drain background list thumbnails
-        if let Ok(mut q) = self.thumb_queue.try_lock() {
-            if !q.is_empty() {
-                for item in q.drain(..) {
-                    if let Some(ri) = bgra_to_render_image(&item.frame) {
-                        self.textures.set_thumb(item.key, ri);
-                        dirty = true;
-                    }
-                }
-            }
-        }
-
-        // 5. Sync active export job
+        // 4. Sync active export job
         let mut finished_export: Option<ExportJob> = None;
         if let Some(shared) = &self.export_shared {
             if let Ok(guard) = shared.try_lock() {
@@ -457,10 +514,12 @@ impl VodSplitterApp {
             self.refresh_export_plan();
         }
 
-        // 6. Sync background Start.gg + OCR alignment
-        // The match rebuilds every set, so it waits for an open prompt or drag that points at one.
+        // 5. Sync background Start.gg + OCR alignment
+        // The match rebuilds every set, so it waits for a rename, popover or drag that points at one.
         let mut sgg_done = None;
-        let busy = self.prompt.is_some() || self.drag != TimelineDrag::None;
+        let busy = self.active_field.is_some()
+            || self.popover.is_some()
+            || self.drag != TimelineDrag::None;
         if let Some(task) = self.startgg_task.as_ref().filter(|_| !busy) {
             if let Ok(guard) = task.try_lock() {
                 if let StartGgTask::Done(res) = &*guard {
@@ -471,7 +530,7 @@ impl VodSplitterApp {
         if let Some(res) = sgg_done {
             self.startgg_task = None;
             match res {
-                Ok((url, mut games, sets)) => self.finish_startgg_sync(url, &mut games, sets, cx),
+                Ok(matched) => self.finish_startgg_sync(matched, cx),
                 Err(msg) => self.set_status(Tone::Error, format!("Start.gg: {msg}")),
             }
             dirty = true;
@@ -536,18 +595,16 @@ impl VodSplitterApp {
         } else {
             self.status = None;
         }
+        self.set_onboarding_video(path);
+    }
+
+    fn set_onboarding_video(&mut self, path: PathBuf) {
         self.onboarding_size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
         self.onboarding_video = Some(path);
     }
 
     fn on_welcome(&self) -> bool {
         self.scan_shared.is_none() && self.model.is_none()
-    }
-
-    fn clear_onboarding_video(&mut self, cx: &mut Context<Self>) {
-        self.onboarding_video = None;
-        self.onboarding_size = 0;
-        cx.notify();
     }
 
     fn start_onboarding(&mut self, cx: &mut Context<Self>) {
@@ -557,7 +614,7 @@ impl VodSplitterApp {
         if self.onboarding_url_blocks() {
             return;
         }
-        self.onboarding_url_focused = false;
+        self.blur_field();
         let url = self.onboarding_link();
         self.open_video(path, url, cx);
     }
@@ -596,6 +653,9 @@ impl VodSplitterApp {
                         if let Some(m) = &mut app.model {
                             m.project.output_dir = Some(dir);
                             app.export_error = None;
+                            if app.export_shared.is_none() {
+                                app.export_job = None;
+                            }
                             app.save_now();
                             app.refresh_export_plan();
                             cx.notify();
@@ -652,7 +712,7 @@ impl VodSplitterApp {
     /// Scans the open VOD again. The project stays aside until the new scan is in.
     fn rescan(&mut self, cx: &mut Context<Self>) {
         cx.notify();
-        self.confirm_rescan = false;
+        self.close_popover(cx);
         let (Some(m), Ok(ff)) = (&self.model, self.ff.clone()) else {
             return;
         };
@@ -751,7 +811,7 @@ impl VodSplitterApp {
         proj.signal = res.signal;
         proj.warnings = res.warnings;
         let summary = format!(
-            "Scanned in {:.1}s · {:.0}x",
+            "Scanned in {:.1}s · {:.0}×",
             res.total_seconds,
             proj.media.duration / res.total_seconds.max(0.01)
         );
@@ -793,18 +853,14 @@ impl VodSplitterApp {
     /// Saves and unloads the current project. A running export carries on.
     fn close_project(&mut self) {
         let saved = self.save_now();
-        self.thumb_cancel.store(true, Ordering::SeqCst);
         self.edge_cancel.store(true, Ordering::SeqCst);
         self.edge_gen += 1;
         self.edge_times.clear();
         self.edge_loading = false;
-        self.thumbs_requested.clear();
+        self.trim_open = false;
+        self.trim_auto_opened = false;
         self.drag = TimelineDrag::None;
         self.drag_cut = None;
-        self.confirm_rescan = false;
-        if let Ok(mut q) = self.thumb_queue.lock() {
-            q.clear();
-        }
         self.player = None;
         self.textures.clear_all();
         self.model = None;
@@ -812,20 +868,23 @@ impl VodSplitterApp {
         self.startgg_task = None;
         self.startgg_snapshot.clear();
         self.pending_startgg_url = None;
-        self.prompt = None;
+        self.popover = None;
+        self.active_field = None;
+        self.rename_target = None;
+        self.startgg_input.clear();
         self.export_open = false;
         self.export_plan = None;
         self.export_error = None;
         if self.export_shared.is_none() {
             self.export_job = None;
         }
-        self.sidebar_review_only = false;
+        self.pane_review = false;
         if saved {
             self.status = None;
         }
     }
 
-    /// Shows `model`, with `selected` or else its first game selected.
+    /// Shows `model`, with `selected` or else its first set selected.
     fn load_editor_model(
         &mut self,
         model: EditorModel,
@@ -839,54 +898,18 @@ impl VodSplitterApp {
             self.onboarding_size = 0;
             self.onboarding_url.clear();
         }
-        self.onboarding_url_focused = false;
         let first_sel = selected
-            .or_else(|| proj.games.first().map(|g| Selection::Game(g.id.clone())))
-            .or_else(|| proj.sets.first().map(|s| Selection::Set(s.id.clone())));
+            .or_else(|| proj.sets.first().map(|s| Selection::Set(s.id.clone())))
+            .or_else(|| proj.games.first().map(|g| Selection::Game(g.id.clone())));
 
         self.player = Some(VideoPlayer::new(ff, proj.path.clone(), proj.media.clone()));
         self.model = Some(model);
+        self.active_field = None;
         self.last_frame_gen = 0;
         self.sidebar_scroll.set_offset(point(px(0.0), px(0.0)));
-        self.thumb_cancel = Arc::new(AtomicBool::new(false));
         self.select_item(first_sel, true, cx);
-        self.queue_thumbs();
-    }
-
-    /// Decodes sidebar thumbnails, in the background, for every game that has none yet.
-    fn queue_thumbs(&mut self) {
-        let (Some(m), Ok(ff)) = (&self.model, self.ff.clone()) else {
-            return;
-        };
-        let mut wanted: Vec<(String, f64)> = Vec::new();
-        for g in &m.project.games {
-            if !self.textures.has_thumb(&g.id) && self.thumbs_requested.insert(g.id.clone()) {
-                wanted.push((g.id.clone(), (g.go + 2.0).min(g.end)));
-            }
-        }
-        if wanted.is_empty() {
-            return;
-        }
-        let path = m.project.path.clone();
-        let media = m.project.media.clone();
-        let cancel = Arc::clone(&self.thumb_cancel);
-        let queue = Arc::clone(&self.thumb_queue);
-        std::thread::spawn(move || {
-            for (key, t) in wanted {
-                if cancel.load(Ordering::Relaxed) {
-                    return;
-                }
-                let Ok(frame) = ff.extract_bgra_frame(&path, &media, t, 160) else {
-                    continue;
-                };
-                if let Ok(mut q) = queue.lock() {
-                    // Checked under the lock, so a closed project's frame never lands in the next.
-                    if !cancel.load(Ordering::Relaxed) {
-                        q.push(ThumbResult { key, frame });
-                    }
-                }
-            }
-        });
+        // Nobody picked this one, so it does not open the drawer.
+        self.close_trim(cx);
     }
 
     fn stop_scan(&mut self) {
@@ -900,7 +923,12 @@ impl VodSplitterApp {
     }
 
     fn cancel_scan(&mut self, cx: &mut Context<Self>) {
+        let path = self.scanning_path.take();
         self.stop_scan();
+        if let Some(path) = path.filter(|_| self.rescan_from.is_none()) {
+            // Back on Welcome with the file still chosen, however it was opened.
+            self.set_onboarding_video(path);
+        }
         self.return_from_rescan(cx);
         cx.notify();
     }
@@ -936,38 +964,24 @@ impl VodSplitterApp {
         }
     }
 
-    fn active_selection_banner(&self) -> String {
-        let (Some(m), Some(sel)) = (&self.model, &self.selected) else {
-            return String::new();
-        };
-        let set_title = |sid: &str| {
-            let i = m.project.sets.iter().position(|s| s.id == sid)?;
-            let label = &m.project.sets[i].label;
-            Some(if label.is_empty() {
-                format!("Set {}", i + 1)
-            } else {
-                label.clone()
-            })
-        };
-        let title = match sel {
-            Selection::Set(sid) => set_title(sid),
-            Selection::Game(gid) => m.project.games.iter().find(|g| &g.id == gid).map(|g| {
-                let Some(title) = g.set_id.as_deref().and_then(set_title) else {
-                    return "Game".to_string();
-                };
-                let mut members = m.project.games.iter().filter(|x| x.set_id == g.set_id);
-                let n = members.position(|x| &x.id == gid).unwrap_or(0) + 1;
-                format!("{title} · Game {n}")
-            }),
-        };
-        title.unwrap_or_default()
+    fn select_item(&mut self, sel: Option<Selection>, seek_to_start: bool, cx: &mut Context<Self>) {
+        self.select_item_with_trim(sel, seek_to_start, true, cx);
     }
 
-    fn select_item(&mut self, sel: Option<Selection>, seek_to_start: bool, cx: &mut Context<Self>) {
+    fn select_item_with_trim(
+        &mut self,
+        sel: Option<Selection>,
+        seek_to_start: bool,
+        auto_trim: bool,
+        cx: &mut Context<Self>,
+    ) {
         if self.selected != sel {
             self.selected = sel;
             // The old item's frames must not pass for the new one's.
             self.textures.set_edge_frames(Vec::new());
+            if auto_trim {
+                self.follow_selection_with_trim();
+            }
         }
         self.sidebar_reveal.set(true);
         if seek_to_start {
@@ -981,16 +995,48 @@ impl VodSplitterApp {
         cx.notify();
     }
 
+    /// A flagged game opens the trim drawer, and leaving it closes it again. Set-level flags are
+    /// about grouping rather than cuts, so they leave the drawer closed. A drawer the user opened
+    /// stays.
+    fn follow_selection_with_trim(&mut self) {
+        if !self.trim_open || self.trim_auto_opened {
+            let flagged_game = matches!(self.selected, Some(Selection::Game(_)))
+                && self.selection_needs_check();
+            self.trim_open = flagged_game;
+            self.trim_auto_opened = flagged_game;
+        }
+    }
+
+    fn open_trim(&mut self, cx: &mut Context<Self>) {
+        if self.selected.is_some() && !self.trim_open {
+            self.trim_open = true;
+            self.trim_auto_opened = false;
+            self.refresh_edge_frames();
+            cx.notify();
+        }
+    }
+
+    fn close_trim(&mut self, cx: &mut Context<Self>) {
+        self.trim_open = false;
+        self.trim_auto_opened = false;
+        self.refresh_edge_frames();
+        cx.notify();
+    }
+
+    /// Decodes the frames around both cuts, which only the open drawer shows.
     fn refresh_edge_frames(&mut self) {
         self.edge_cancel.store(true, Ordering::SeqCst);
-        let Some((start, end)) = self.selected_range() else {
+        let range = self.selected_range();
+        if let Some((start, _)) = range {
+            self.selected_at = start;
+        }
+        let Some((start, end)) = range.filter(|_| self.trim_open) else {
             self.edge_gen += 1;
             self.edge_times.clear();
             self.edge_loading = false;
             self.textures.set_edge_frames(Vec::new());
             return;
         };
-        self.selected_at = start;
         let Some(m) = &self.model else { return };
         let Ok(ff) = self.ff.clone() else { return };
 
@@ -1059,6 +1105,7 @@ impl VodSplitterApp {
     }
 
     fn nudge_selected(&mut self, edge: Edge, delta: f64, cx: &mut Context<Self>) {
+        self.open_trim(cx);
         let Some((s, e)) = self.selected_range() else { return };
         let target = match edge {
             Edge::Start => s + delta,
@@ -1069,8 +1116,10 @@ impl VodSplitterApp {
 
     fn approve_and_next(&mut self, cx: &mut Context<Self>) {
         let cur = self.selected.clone();
+        let flagged = self.selection_needs_check();
         let next = if let Some(m) = &mut self.model {
-            if let Some(sel) = &cur {
+            // Approving something that was never in doubt would be an undo step nobody can see.
+            if let Some(sel) = cur.as_ref().filter(|_| flagged) {
                 match sel {
                     Selection::Game(id) => {
                         m.set_game_checked(id, true);
@@ -1088,7 +1137,10 @@ impl VodSplitterApp {
         if let Some(n) = next {
             self.select_item(Some(n), true, cx);
         } else {
-            self.set_status(Tone::Ok, "Nothing left to review");
+            if self.trim_auto_opened {
+                self.close_trim(cx);
+            }
+            self.set_status(Tone::Ok, "Nothing left to look at");
             cx.notify();
         }
     }
@@ -1101,170 +1153,9 @@ impl VodSplitterApp {
         if let Some(n) = next {
             self.select_item(Some(n), true, cx);
         } else {
-            self.set_status(Tone::Ok, "Nothing left to review");
+            self.set_status(Tone::Ok, "Nothing left to look at");
             cx.notify();
         }
-    }
-
-    fn open_rename_prompt(
-        &mut self,
-        sel: Selection,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(m) = &self.model else { return };
-        let (title, initial) = match &sel {
-            Selection::Game(id) => {
-                let g = m.project.games.iter().find(|g| &g.id == id);
-                ("Rename Game", g.map(|g| g.label.clone()).unwrap_or_default())
-            }
-            Selection::Set(id) => {
-                let s = m.project.sets.iter().find(|s| &s.id == id);
-                ("Rename Set", s.map(|s| s.label.clone()).unwrap_or_default())
-            }
-        };
-
-        let weak = cx.entity().downgrade();
-        let weak2 = weak.clone();
-        let sel_c = sel.clone();
-        let theme = self.theme();
-        let prompt = cx.new(|cx| {
-            InlinePrompt::new(
-                PromptSpec {
-                    title: title.into(),
-                    placeholder: "Name".into(),
-                    action: "Save".into(),
-                    initial,
-                    multiline: false,
-                },
-                theme,
-                window,
-                cx,
-                move |val, w, cx| {
-                    let _ = weak.update(cx, |app, cx| {
-                        app.prompt = None;
-                        if let Some(m) = &mut app.model {
-                            match &sel_c {
-                                Selection::Game(id) => {
-                                    m.set_game_label(id, val.trim().to_string());
-                                }
-                                Selection::Set(id) => {
-                                    m.set_set_label(id, val.trim().to_string());
-                                }
-                            }
-                            app.save_now();
-                        }
-                        app.focus_handle.focus(w, cx);
-                        cx.notify();
-                    });
-                },
-                move |w, cx| {
-                    let _ = weak2.update(cx, |app, cx| {
-                        app.prompt = None;
-                        app.focus_handle.focus(w, cx);
-                        cx.notify();
-                    });
-                },
-            )
-        });
-        self.prompt = Some(prompt);
-        cx.notify();
-    }
-
-    fn open_paste_sets_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(m) = &self.model else { return };
-        let start_set = match &self.selected {
-            Some(Selection::Set(id)) => id.clone(),
-            _ => match m.project.sets.first() {
-                Some(s) => s.id.clone(),
-                None => return,
-            },
-        };
-        let weak = cx.entity().downgrade();
-        let weak2 = weak.clone();
-        let theme = self.theme();
-        let prompt = cx.new(|cx| {
-            InlinePrompt::new(
-                PromptSpec {
-                    title: "Set Names".into(),
-                    placeholder: "One per line".into(),
-                    action: "Apply".into(),
-                    initial: String::new(),
-                    multiline: true,
-                },
-                theme,
-                window,
-                cx,
-                move |val, w, cx| {
-                    let _ = weak.update(cx, |app, cx| {
-                        app.prompt = None;
-                        if let Some(m) = &mut app.model {
-                            let n = m.paste_set_labels(&start_set, &val);
-                            if app.save_now() {
-                                let named = format!("Named {}", widgets::count(n, "set"));
-                                app.set_status(Tone::Ok, named);
-                            }
-                        }
-                        app.focus_handle.focus(w, cx);
-                        cx.notify();
-                    });
-                },
-                move |w, cx| {
-                    let _ = weak2.update(cx, |app, cx| {
-                        app.prompt = None;
-                        app.focus_handle.focus(w, cx);
-                        cx.notify();
-                    });
-                },
-            )
-        });
-        self.prompt = Some(prompt);
-        cx.notify();
-    }
-
-    fn open_startgg_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let initial = self
-            .model
-            .as_ref()
-            .and_then(|m| m.project.startgg_url.clone())
-            .unwrap_or_default();
-        let weak = cx.entity().downgrade();
-        let weak2 = weak.clone();
-        let theme = self.theme();
-        let prompt = cx.new(|cx| {
-            InlinePrompt::new(
-                PromptSpec {
-                    title: "Start.gg URL".into(),
-                    placeholder: welcome::URL_PLACEHOLDER.into(),
-                    action: "Match".into(),
-                    initial,
-                    multiline: false,
-                },
-                theme,
-                window,
-                cx,
-                move |val, w, cx| {
-                    let _ = weak.update(cx, |app, cx| {
-                        app.prompt = None;
-                        app.focus_handle.focus(w, cx);
-                        let url = val.trim().to_string();
-                        if !url.is_empty() {
-                            app.run_startgg_sync(url, cx);
-                        }
-                        cx.notify();
-                    });
-                },
-                move |w, cx| {
-                    let _ = weak2.update(cx, |app, cx| {
-                        app.prompt = None;
-                        app.focus_handle.focus(w, cx);
-                        cx.notify();
-                    });
-                },
-            )
-        });
-        self.prompt = Some(prompt);
-        cx.notify();
     }
 
     fn run_startgg_sync(&mut self, url: String, cx: &mut Context<Self>) {
@@ -1297,7 +1188,12 @@ impl VodSplitterApp {
                     return Err("no bracket sets fit these games".into());
                 }
                 let sets = apply_aligned_sets(&mut games, &aligned, media.duration);
-                Ok((url, games, sets))
+                Ok(Matched {
+                    tournament: bracket.display_tournament(),
+                    url,
+                    games,
+                    sets,
+                })
             })();
             if let Ok(mut guard) = task.lock() {
                 *guard = StartGgTask::Done(outcome);
@@ -1306,26 +1202,26 @@ impl VodSplitterApp {
         cx.notify();
     }
 
-    fn finish_startgg_sync(
-        &mut self,
-        url: String,
-        games: &mut Vec<Game>,
-        sets: Vec<VodSet>,
-        cx: &mut Context<Self>,
-    ) {
+    fn finish_startgg_sync(&mut self, matched: Matched, cx: &mut Context<Self>) {
+        let Matched {
+            url,
+            tournament,
+            mut games,
+            sets,
+        } = matched;
         let snapshot = std::mem::take(&mut self.startgg_snapshot);
         let Some(m) = &mut self.model else { return };
-        if !keep_edits(games, &snapshot, &m.project.games) {
+        if !keep_edits(&mut games, &snapshot, &m.project.games) {
             self.set_status(Tone::Error, "Start.gg: games changed while matching, run it again");
             return;
         }
-        let matched = games.iter().filter(|g| g.set_id.is_some()).count();
+        let in_sets = games.iter().filter(|g| g.set_id.is_some()).count();
         let summary = format!(
             "Matched {} · {}",
             widgets::count(sets.len(), "set"),
-            widgets::count(matched, "game")
+            widgets::count(in_sets, "game")
         );
-        m.apply_startgg_alignment(std::mem::take(games), sets, url);
+        m.apply_startgg_alignment(games, sets, url, tournament);
         // Set ids are rebuilt by the match, so the same id can now be another set.
         let was = match &self.selected {
             Some(Selection::Set(_)) => Some(Selection::Set(String::new())),
@@ -1372,7 +1268,6 @@ impl VodSplitterApp {
                     .as_ref()
                     .map_or(0, |f| estimate_export_bytes(f, &p.media, p.export_mode)),
                 files: files.map_err(|e| e.to_string()),
-                folder_exists: dir.is_dir(),
             }
         });
     }
@@ -1457,10 +1352,11 @@ impl VodSplitterApp {
         cx.notify();
     }
 
-    /// Undo and redo are for the editor itself, never for a project behind a sheet or prompt.
+    /// Undo and redo are for the editor itself, never for a project behind a sheet or popover.
     fn can_edit(&self) -> bool {
         self.model.is_some()
-            && self.prompt.is_none()
+            && self.popover.is_none()
+            && self.active_field.is_none()
             && !self.export_open
             && self.drag == TimelineDrag::None
     }
@@ -1489,7 +1385,6 @@ impl VodSplitterApp {
             .as_ref()
             .and_then(|m| m.resolve_selection(self.selected.as_ref(), self.selected_at));
         self.select_item(keep, false, cx);
-        self.queue_thumbs();
     }
 
     fn toggle_play(&mut self, cx: &mut Context<Self>) {
@@ -1558,7 +1453,13 @@ impl VodSplitterApp {
     }
 
     /// Mouse-down on a timeline.
-    fn grab_timeline(&mut self, drag: TimelineDrag, x: Pixels, cx: &mut Context<Self>) {
+    fn grab_timeline(
+        &mut self,
+        drag: TimelineDrag,
+        x: Pixels,
+        click_count: usize,
+        cx: &mut Context<Self>,
+    ) {
         let Some(at) = self.drag_time(drag, x) else {
             return;
         };
@@ -1568,14 +1469,14 @@ impl VodSplitterApp {
         match drag {
             TimelineDrag::Overview => {
                 self.seek(at);
-                // Only the press selects. Dragging on across other games just scrubs.
-                let hit = self.model.as_ref().and_then(|m| {
-                    let mut games = m.project.games.iter();
-                    games.find(|g| (g.start..=g.end).contains(&at))
-                });
-                let hit = hit.map(|g| Selection::Game(g.id.clone()));
+                // Only the press selects, and never auto-opens the trim drawer so the ribbon stays
+                // put under the pointer. Dragging across other sets just scrubs.
+                let hit = self
+                    .model
+                    .as_ref()
+                    .and_then(|m| ribbon_hit(&m.project, self.selected.as_ref(), at, click_count));
                 if hit.is_some() && hit != self.selected {
-                    self.select_item(hit, false, cx);
+                    self.select_item_with_trim(hit, false, false, cx);
                 }
             }
             TimelineDrag::ZoomStart => {
@@ -1632,6 +1533,7 @@ impl VodSplitterApp {
     }
 
     fn cut_at_playhead(&mut self, edge: Edge, cx: &mut Context<Self>) {
+        self.open_trim(cx);
         if let Some(at) = self.player.as_ref().map(|p| p.current_time()) {
             self.trim_selected(edge, at, cx);
         }
@@ -1648,9 +1550,6 @@ impl VodSplitterApp {
     }
 
     fn on_key_down(&mut self, ev: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
-        if self.prompt.is_some() {
-            return;
-        }
         let ks = &ev.keystroke;
         let shift = ks.modifiers.shift;
 
@@ -1664,7 +1563,22 @@ impl VodSplitterApp {
             self.cancel_scan(cx);
             return;
         }
-        if self.on_welcome() && self.on_welcome_key(ev, cx) {
+        if let Some(field) = self.active_field {
+            self.on_field_key(field, ev, cx);
+            return;
+        }
+        if let Some(pop) = self.popover {
+            if ks.key == "escape" {
+                self.close_popover(cx);
+            } else if pop == Popover::Rescan && ks.key == "enter" && !ev.is_held {
+                self.rescan(cx);
+            }
+            return;
+        }
+        if self.on_welcome() {
+            if ks.key == "enter" && !ev.is_held {
+                self.start_onboarding(cx);
+            }
             return;
         }
         if ks.modifiers.platform || ks.modifiers.control || ks.modifiers.alt {
@@ -1673,10 +1587,6 @@ impl VodSplitterApp {
         // A held key repeats. These act once per press.
         let once = ["enter", "space", "n", "m", "t", "q", "w"];
         if ev.is_held && once.contains(&ks.key.as_str()) {
-            return;
-        }
-        if ks.key == "t" {
-            self.set_theme(self.theme_mode.toggled(), cx);
             return;
         }
         if self.export_open {
@@ -1688,21 +1598,15 @@ impl VodSplitterApp {
         if self.model.is_none() {
             return;
         }
-        if self.confirm_rescan && matches!(ks.key.as_str(), "escape" | "enter") {
-            // Enter normally approves, and must not while a question is open.
-            if ks.key == "escape" {
-                self.confirm_rescan = false;
-                cx.notify();
-            }
-            return;
-        }
-
         match ks.key.as_str() {
             "space" => self.toggle_play(cx),
             "left" => self.seek_by(if shift { -15.0 } else { -5.0 }),
             "right" => self.seek_by(if shift { 15.0 } else { 5.0 }),
             "," => self.seek_frames(-1.0),
             "." => self.seek_frames(1.0),
+            "t" if self.trim_open => self.close_trim(cx),
+            "t" => self.open_trim(cx),
+            "escape" => self.close_trim(cx),
             "i" => self.cut_at_playhead(Edge::Start, cx),
             "o" => self.cut_at_playhead(Edge::End, cx),
             // Shift+[ arrives as `{` on some layouts and platforms.
@@ -1719,34 +1623,6 @@ impl VodSplitterApp {
         }
     }
 
-    /// Welcome-screen keys. A focused URL field takes every key, so typing never hits a shortcut.
-    /// `false` when the key was not used.
-    fn on_welcome_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
-        let ks = &ev.keystroke;
-        if ks.key == "enter" {
-            if !ev.is_held {
-                self.start_onboarding(cx);
-            }
-            return true;
-        }
-        if !self.onboarding_url_focused {
-            return false;
-        }
-        if ks.key == "escape" {
-            self.blur_url_field(cx);
-        } else {
-            self.onboarding_url.handle_key(ks, false, cx);
-        }
-        cx.notify();
-        true
-    }
-
-    fn blur_url_field(&mut self, cx: &mut Context<Self>) {
-        self.onboarding_url_focused = false;
-        self.onboarding_url.deselect();
-        cx.notify();
-    }
-
     fn on_files_dropped(&mut self, paths: &ExternalPaths, cx: &mut Context<Self>) {
         if self.scan_shared.is_some() {
             return;
@@ -1758,6 +1634,24 @@ impl VodSplitterApp {
         }
         cx.notify();
     }
+}
+
+/// What to save so the app looks like `target`: the system's setting where that already does.
+fn appearance_for(target: ThemeMode, os: ThemeMode) -> Appearance {
+    match target {
+        _ if target == os => Appearance::System,
+        ThemeMode::Light => Appearance::Light,
+        ThemeMode::Dark => Appearance::Dark,
+    }
+}
+
+/// Keeps the native title bar in step with an explicit choice. `None` lets it follow the system.
+fn apply_window_appearance(appearance: Appearance, cx: &App) {
+    cx.set_window_appearance(match appearance {
+        Appearance::System => None,
+        Appearance::Light => Some(WindowAppearance::Light),
+        Appearance::Dark => Some(WindowAppearance::Dark),
+    });
 }
 
 fn file_name(path: &Path) -> String {
@@ -1772,6 +1666,7 @@ fn keep_settings(new: &mut Project, before: Project) {
     new.export_mode = before.export_mode;
     new.exports = before.exports;
     new.startgg_url = before.startgg_url;
+    new.tournament_name = before.tournament_name;
 }
 
 /// Carries trims, labels and approvals made during a match over to its result. `false` when games
@@ -1805,15 +1700,15 @@ impl Focusable for VodSplitterApp {
 impl Render for VodSplitterApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme();
-        // A prompt that closed with its project leaves nothing focused, and keys would go nowhere.
-        if self.prompt.is_none() && !self.focus_handle.is_focused(window) {
+        // Every key comes through here, also the ones for text fields and popovers.
+        if !self.focus_handle.is_focused(window) {
             self.focus_handle.focus(window, cx);
         }
 
         let body = if self.scan_shared.is_some() {
             self.render_scanning(&t, cx)
         } else if self.model.is_some() {
-            self.render_editor(&t, cx)
+            self.render_editor(&t, window.viewport_size(), cx)
         } else {
             self.render_welcome(&t, cx)
         };
@@ -1821,15 +1716,21 @@ impl Render for VodSplitterApp {
         div()
             .id("root-app")
             .size_full()
-            .bg(t.bg_app)
-            .text_color(t.text_primary)
+            .bg(t.canvas)
+            .text_color(t.ink)
+            .typ(ROW)
             .relative()
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_key_down))
             .on_action(cx.listener(|this, _: &menus::Undo, _, cx| this.undo(cx)))
             .on_action(cx.listener(|this, _: &menus::Redo, _, cx| this.redo(cx)))
             .on_action(cx.listener(|this, _: &menus::OpenVideo, _, cx| {
-                if this.prompt.is_none() && this.scan_shared.is_none() {
+                let typing = this.active_field.is_some_and(|f| f != Field::Welcome);
+                if !typing
+                    && !this.export_open
+                    && this.popover.is_none()
+                    && this.scan_shared.is_none()
+                {
                     this.open_file_dialog(cx);
                 }
             }))
@@ -1841,15 +1742,15 @@ impl Render for VodSplitterApp {
             .child(accept_drops_after_typing())
             .child(track_timeline_drag(cx.entity().downgrade()))
             .child(body)
+            .children(self.render_popover(&t, window.viewport_size(), cx))
             .when(self.export_open && self.model.is_some(), |this| {
-                this.child(self.render_export_modal(&t, cx))
+                this.child(self.render_export_sheet(&t, cx))
             })
             .when(
                 matches!(self.drag, TimelineDrag::ZoomStart | TimelineDrag::ZoomEnd),
                 // Keeps the resize cursor when the pointer leaves the strip.
                 |this| this.child(div().absolute().inset_0().occlude().cursor_col_resize()),
             )
-            .when_some(self.prompt.clone(), |this, prompt| this.child(prompt))
     }
 }
 
@@ -1956,7 +1857,17 @@ fn main() {
         })
         .detach();
 
-        let bounds = Bounds::centered(None, size(px(1380.0), px(860.0)), cx);
+        let default_size = cx
+            .primary_display()
+            .map(|d| {
+                let vis = d.visible_bounds().size;
+                let w = f32::from(vis.width).min(1380.0).max(1200.0);
+                // Leave room for the native title bar on smaller laptop displays (e.g., 13" MacBook).
+                let h = (f32::from(vis.height) - 36.0).min(860.0).max(720.0);
+                size(px(w), px(h))
+            })
+            .unwrap_or_else(|| size(px(1380.0), px(860.0)));
+        let bounds = Bounds::centered(None, default_size, cx);
         let init = initial_file.clone();
         cx.open_window(
             WindowOptions {
@@ -1970,7 +1881,10 @@ fn main() {
             },
             move |window, cx| {
                 cx.activate(true);
-                cx.new(|cx| VodSplitterApp::new(window, cx, init, open_requests))
+                cx.new(|cx| {
+                    let store = Store::open_default();
+                    VodSplitterApp::new(window, cx, store, init, open_requests)
+                })
             },
         )
         .detach_and_log_err(cx);
@@ -1978,8 +1892,44 @@ fn main() {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// Set s1 with g1 0..100 and g2 120..200, set s2 with g3 300..400, in a 500 s VOD.
+    pub(crate) fn project() -> Project {
+        let media = Media {
+            duration: 500.0,
+            fps: 60.0,
+            width: 1280,
+            height: 720,
+            size_bytes: 50_000_000,
+            ..Default::default()
+        };
+        let mut p = Project::new("id".into(), "/v/weekly.mp4".into(), media);
+        for (id, set, start, end) in [
+            ("g1", "s1", 0.0, 100.0),
+            ("g2", "s1", 120.0, 200.0),
+            ("g3", "s2", 300.0, 400.0),
+        ] {
+            p.games.push(Game {
+                set_id: Some(set.into()),
+                ..game(id, start, end)
+            });
+        }
+        for (id, start, end) in [("s1", 0.0, 200.0), ("s2", 300.0, 400.0)] {
+            p.sets.push(VodSet {
+                id: id.into(),
+                label: String::new(),
+                start,
+                end,
+                confidence: 1.0,
+                flags: Vec::new(),
+                included: true,
+                checked: false,
+            });
+        }
+        p
+    }
 
     fn game(id: &str, start: f64, end: f64) -> Game {
         Game {
@@ -2028,12 +1978,14 @@ mod tests {
         before.output_dir = Some("/clips".into());
         before.export_mode = vod_core::types::ExportMode::Exact;
         before.startgg_url = Some("https://www.start.gg/x".into());
+        before.tournament_name = Some("Supernova 2026".into());
         before.games = vec![game("g1", 0.0, 100.0)];
         let mut new = Project::new("id".into(), path, Media::default());
         keep_settings(&mut new, before);
         assert_eq!(new.output_dir, Some("/clips".into()));
         assert_eq!(new.export_mode, vod_core::types::ExportMode::Exact);
         assert_eq!(new.startgg_url.as_deref(), Some("https://www.start.gg/x"));
+        assert_eq!(new.tournament_name.as_deref(), Some("Supernova 2026"));
         assert!(new.games.is_empty());
     }
 

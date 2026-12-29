@@ -1,113 +1,76 @@
-//! Welcome form (VOD + optional bracket) and scan progress.
+//! Welcome form (VOD and optional bracket) and scan progress.
 
 use gpui::{
-    AnyElement, Context, ExternalPaths, FontWeight, MouseButton, MouseDownEvent, MouseMoveEvent,
-    SharedString, div, prelude::*, px,
+    AnyElement, Context, ExternalPaths, FontWeight, MouseButton, MouseDownEvent, div, prelude::*,
+    px, transparent_black,
 };
 use vod_core::startgg::parse_startgg_url;
-use vod_core::types::format_hms;
+use vod_core::types::{RecentItem, ScanProgress, format_hms};
 
-use crate::theme::Theme;
+use crate::icons::{self, icon};
+use crate::popover::Field;
+use crate::theme::{CONTROL, DISPLAY, LEAD, META, ROW, SHEET_TITLE, Theme, TypeExt};
 use crate::widgets::{
-    button, count, divider, dot, figures, format_bytes, ghost_button, pill, progress_bar,
-    pulsing_dot, section_label,
+    count, figures, format_bytes, hairline, icon_button, lead, primary_button, progress_line,
+    text_action,
 };
 use crate::{Tone, VodSplitterApp, file_name};
 
-pub const URL_PLACEHOLDER: &str = "https://www.start.gg/tournament/.../brackets/...";
-const CARD_W: f32 = 560.0;
-/// Same height empty and filled, so the form does not move when a file lands.
-const VIDEO_FIELD_H: f32 = 76.0;
+pub const BAD_LINK: &str = "That isn't an event or bracket link.";
+const COLUMN_W: f32 = 560.0;
+const LABEL_W: f32 = 96.0;
 
 /// A Start.gg link that names an event or a bracket, which is what a match needs.
 pub fn link_ready(url: &str) -> bool {
     url.contains("start.gg/") && parse_startgg_url(url).is_ok()
 }
 
+fn ffmpeg_missing() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "FFmpeg is missing. Run brew install ffmpeg, then reopen the app."
+    } else if cfg!(target_os = "windows") {
+        "FFmpeg is missing. Run winget install ffmpeg, then reopen the app."
+    } else {
+        "FFmpeg is missing. Install it with your package manager, then reopen the app."
+    }
+}
+
+fn recent_summary(r: &RecentItem) -> String {
+    format!(
+        "{} · {} · {}",
+        count(r.set_count, "set"),
+        count(r.game_count, "game"),
+        format_hms(r.duration)
+    )
+}
+
+/// Progress as one sentence, its figures marked strong.
+fn scan_sentence(p: &ScanProgress) -> Vec<(String, bool)> {
+    let plain = |s: &str| (s.to_string(), false);
+    let mut out = vec![(format!("{}. ", p.phase), false)];
+    let speed = (p.speed >= 1.5).then(|| format!("{:.0}×", p.speed));
+    match (p.eta_seconds, speed) {
+        (Some(eta), Some(speed)) => out.extend([
+            (format_hms(eta), true),
+            plain(" left at "),
+            (speed, true),
+            plain("."),
+        ]),
+        (Some(eta), None) => out.extend([(format_hms(eta), true), plain(" left.")]),
+        _ if p.elapsed_seconds >= 1.0 => {
+            out.extend([(format_hms(p.elapsed_seconds), true), plain(" so far.")])
+        }
+        _ => {}
+    }
+    out
+}
+
 impl VodSplitterApp {
-    pub(crate) fn render_welcome(&self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let (engine_color, engine) = match &self.ff {
-            Ok(_) => (t.ok, self.encoder_label().to_string()),
-            Err(_) => (t.danger, "FFmpeg not found".to_string()),
-        };
-
-        let header = div()
-            .w(px(CARD_W))
-            .flex_shrink_0()
-            .px_1()
-            .flex()
-            .items_end()
-            .justify_between()
-            .child(
-                div()
-                    .text_2xl()
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(t.text_primary)
-                    .child("Smash VOD Splitter"),
-            )
-            .child(
-                div()
-                    .pb_1()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .text_xs()
-                    .text_color(t.text_secondary)
-                    .child(dot(engine_color))
-                    .child(engine),
-            );
-
-        let card = div()
-            .w(px(CARD_W))
-            .flex_shrink_0()
-            .p_6()
-            .rounded_xl()
-            .bg(t.bg_surface)
-            .border_1()
-            .border_color(t.hairline)
-            .flex()
-            .flex_col()
-            .gap_5()
-            // The window takes a drop anywhere. The card shows that it will.
-            .drag_over::<ExternalPaths>({
-                let (accent, soft) = (t.accent, t.accent_soft);
-                move |s, _, _, _| s.border_color(accent).bg(soft)
-            })
-            .child(self.render_video_field(t, cx))
-            .child(divider(t))
-            .child(self.render_url_field(t, cx))
-            .when_some(
-                self.status.clone().filter(|s| s.tone == Tone::Error),
-                |d, s| {
-                    d.child(
-                        div()
-                            .w_full()
-                            .px_3()
-                            .py_2()
-                            .rounded_lg()
-                            .bg(t.danger_soft)
-                            .text_sm()
-                            .text_color(t.danger_text)
-                            .child(s.text),
-                    )
-                },
-            )
-            .child(self.render_scan_button(t, cx))
-            .when(!self.recents.is_empty(), |d| {
-                d.child(divider(t)).child(self.render_recents(t, cx))
-            });
-
+    /// Open canvas with one centred column, shared by the form and the scan.
+    fn open_page(&self, t: &Theme, column: gpui::Div, cx: &mut Context<Self>) -> gpui::Div {
         div()
             .size_full()
             .relative()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    if this.onboarding_url_focused {
-                        this.blur_url_field(cx);
-                    }
-                }),
-            )
             .child(
                 div()
                     .id("welcome-scroll")
@@ -118,459 +81,310 @@ impl VodSplitterApp {
                             .w_full()
                             .min_h_full()
                             .flex_shrink_0()
-                            .py_12()
+                            .py(px(64.0))
                             .flex()
                             .flex_col()
                             .items_center()
                             .justify_center()
-                            .gap_4()
-                            .child(header)
-                            .child(card),
+                            .child(column.w(px(COLUMN_W)).flex_shrink_0().flex().flex_col()),
                     ),
             )
             .child(
                 div()
                     .absolute()
-                    .top_4()
-                    .right_4()
+                    .top(px(16.0))
+                    .right(px(16.0))
                     .child(self.theme_toggle(t, cx)),
             )
+    }
+
+    pub(crate) fn render_welcome(&self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let problem = match &self.ff {
+            Err(_) => Some(ffmpeg_missing().to_string()),
+            Ok(_) => self
+                .status
+                .as_ref()
+                .filter(|s| s.tone == Tone::Error)
+                .map(|s| s.text.clone()),
+        };
+        let focused = self.active_field == Some(Field::Welcome);
+        let column = div()
+            .child(div().typ(DISPLAY).child("Smash VOD Splitter"))
+            .map(|d| match problem {
+                Some(text) => d.child(
+                    div()
+                        .mt(px(12.0))
+                        .mb(px(24.0))
+                        .typ(CONTROL)
+                        .text_color(t.danger)
+                        .child(text),
+                ),
+                None => d.child(div().h(px(40.0))),
+            })
+            .child(hairline(t))
+            .child(self.render_video_row(t, cx))
+            .child(hairline(t))
+            .child(self.render_link_row(t, focused, cx))
+            .child(hairline(t).when(focused, |d| d.bg(t.focus)))
+            .child(self.render_start_row(t, cx))
+            .when(!self.recents.is_empty(), |d| {
+                d.child(self.render_recents(t, cx))
+            });
+
+        let rim = t.focus;
+        self.open_page(t, column, cx)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.active_field.is_some() {
+                        this.blur_field();
+                        cx.notify();
+                    }
+                }),
+            )
+            .border_2()
+            .border_color(transparent_black())
+            // The window takes a drop anywhere. The rim shows that it will.
+            .drag_over::<ExternalPaths>(move |s, _, _, _| s.border_color(rim))
             .into_any_element()
     }
 
-    fn render_video_field(&self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let field = div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(section_label(t, "Tournament VOD"));
-        let accent = t.accent;
-
+    fn render_video_row(&self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let link = t.link;
+        let row = form_row(t, "Video")
+            .id("video-row")
+            .group("video-row")
+            .cursor_pointer()
+            .on_click(cx.listener(|this, _, _, cx| this.open_file_dialog(cx)));
         let Some(path) = &self.onboarding_video else {
-            return field
+            return row
                 .child(
                     div()
-                        .id("welcome-drop-zone")
-                        .w_full()
-                        .h(px(VIDEO_FIELD_H))
-                        .rounded_lg()
-                        .bg(t.bg_app)
-                        .border_1()
-                        .border_dashed()
-                        .border_color(t.hairline_strong)
-                        .hover(|s| s.border_color(accent))
-                        .drag_over::<ExternalPaths>(move |s, _, _, _| s.border_color(accent))
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .justify_center()
-                        .gap_1()
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _, _, cx| this.open_file_dialog(cx)))
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(t.accent)
-                                .child("Choose or drop a VOD"),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(t.text_muted)
-                                .child("MP4 · MKV · MOV · TS · WebM"),
-                        ),
+                        .typ(LEAD)
+                        .group_hover("video-row", move |s| s.text_color(link))
+                        .child("Choose or drop a file"),
                 )
                 .into_any_element();
         };
-
-        field
-            .child(
-                div()
-                    .w_full()
-                    .h(px(VIDEO_FIELD_H))
-                    .pl_4()
-                    .pr_3()
-                    .rounded_lg()
-                    .bg(t.bg_app)
-                    .border_1()
-                    .border_color(t.hairline)
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_sm()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(t.text_primary)
-                                    .child(file_name(path)),
-                            )
-                            .child(
-                                figures(format_bytes(self.onboarding_size))
-                                    .text_xs()
-                                    .text_color(t.text_secondary),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .child(
-                                button(t, "change-video", "Change")
-                                    .on_click(
-                                        cx.listener(|this, _, _, cx| this.open_file_dialog(cx)),
-                                    ),
-                            )
-                            .child(ghost_button(t, "clear-video", "Clear").on_click(
-                                cx.listener(|this, _, _, cx| this.clear_onboarding_video(cx)),
-                            )),
-                    ),
-            )
-            .into_any_element()
+        let ink = t.ink;
+        row.child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap(px(12.0))
+                .child(
+                    div()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis_middle()
+                        .typ(ROW)
+                        .font_weight(FontWeight::BOLD)
+                        .child(file_name(path)),
+                )
+                .child(
+                    figures(format_bytes(self.onboarding_size))
+                        .typ(CONTROL)
+                        .text_color(t.ink_2),
+                ),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .pl(px(16.0))
+                .typ(CONTROL)
+                .text_color(t.ink_2)
+                .group_hover("video-row", move |s| s.text_color(ink))
+                .child("Change"),
+        )
+        .into_any_element()
     }
 
-    fn render_url_field(&self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let url = self.onboarding_url.value().trim();
-        let focused = self.onboarding_url_focused;
-        let hover = t.hairline_strong;
-
-        div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(
-                div()
-                    .h(px(20.0))
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(section_label(t, "Start.gg URL"))
-                    .child(pill(t.text_secondary, t.bg_tile, "Optional"))
-                    .child(div().flex_1())
-                    .when(link_ready(url), |d| {
-                        d.child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(6.0))
-                                .text_xs()
-                                .text_color(t.ok_text)
-                                .child(dot(t.ok))
-                                .child("Bracket link ready"),
-                        )
-                    })
-                    .when(!url.is_empty() && !link_ready(url), |d| {
-                        d.child(
-                            div()
-                                .text_xs()
-                                .text_color(t.warn_text)
-                                .child("Paste an event or bracket URL, or clear"),
-                        )
-                    }),
+    fn render_link_row(&self, t: &Theme, focused: bool, cx: &mut Context<Self>) -> AnyElement {
+        let value = self.onboarding_url.value();
+        let hint = "Paste a bracket link (optional)";
+        form_row(t, "Start.gg")
+            .id("link-row")
+            .cursor_text()
+            // The whole row focuses the field, not only its line of text.
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                    if focused {
+                        cx.stop_propagation();
+                    } else {
+                        this.press_field(Field::Welcome, ev, cx);
+                    }
+                }),
             )
-            .child(
-                div()
-                    .id("startgg-url-field")
-                    .w_full()
-                    .h(px(40.0))
-                    .pl_4()
-                    .pr_2()
-                    .rounded_lg()
-                    .bg(t.bg_app)
-                    .border_1()
-                    .border_color(if focused { t.accent } else { t.hairline })
-                    .when(!focused, |d| d.hover(|s| s.border_color(hover)))
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .cursor_text()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, ev: &MouseDownEvent, window, cx| {
-                            // The click that focuses selects all, so a paste replaces the old link.
-                            this.onboarding_url_dragging = this.onboarding_url_focused;
-                            if this.onboarding_url_focused {
-                                this.onboarding_url.mouse_down(ev);
-                            } else {
-                                this.onboarding_url_focused = true;
-                                this.onboarding_url.select_all();
-                            }
-                            // Stops here, so the form's own handler does not blur the field again.
-                            this.focus_handle.focus(window, cx);
-                            cx.stop_propagation();
-                            cx.notify();
-                        }),
-                    )
-                    .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
-                        // Only once the field has focus: the focusing click keeps its select-all.
-                        if this.onboarding_url_dragging && this.onboarding_url.mouse_drag(ev) {
-                            cx.notify();
-                        }
-                    }))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(self.onboarding_url.render_line(t, focused, URL_PLACEHOLDER)),
-                    )
-                    .when(!self.onboarding_url.value().is_empty(), |d| {
-                        d.child(ghost_button(t, "clear-url", "Clear").on_click(cx.listener(
-                            |this, _, _, cx| {
-                                this.onboarding_url.clear();
-                                cx.notify();
-                            },
-                        )))
-                    }),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(t.text_muted)
-                    .child("Auto-splits & titles sets"),
-            )
-            .into_any_element()
-    }
-
-    fn render_scan_button(&self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let ready = self.onboarding_video.is_some() && !self.onboarding_url_blocks();
-        let label = if self.onboarding_url.value().trim().is_empty() {
-            "Scan VOD"
-        } else {
-            "Scan & Match"
-        };
-        let hover = t.accent_fill_hover;
-        div()
-            .id("scan-btn")
-            .w_full()
-            .h(px(42.0))
-            .rounded_lg()
-            .flex()
-            .items_center()
-            .justify_center()
-            .text_sm()
-            .font_weight(FontWeight::SEMIBOLD)
-            .map(|d| {
-                if ready {
-                    d.bg(t.accent_fill)
-                        .hover(|s| s.bg(hover))
-                        .text_color(t.on_accent)
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _, _, cx| this.start_onboarding(cx)))
-                } else {
-                    d.bg(t.bg_tile).text_color(t.text_muted)
-                }
+            .child(self.text_field(t, Field::Welcome, ROW, hint, cx))
+            .when(link_ready(value.trim()), |d| {
+                d.child(icon(icons::CHECK, t.ok).ml(px(12.0)))
             })
-            .child(label)
+            .when(!value.is_empty(), |d| {
+                d.child(
+                    icon_button(t, "clear-link", icons::CLOSE)
+                        .ml(px(4.0))
+                        .mr(px(-6.0))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.onboarding_url.clear();
+                            cx.notify();
+                        })),
+                )
+            })
+            .into_any_element()
+    }
+
+    /// Start button. Its room is kept before there is a VOD, so nothing moves when one lands.
+    fn render_start_row(&self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let blocked = self.onboarding_url_blocks();
+        let label = if self.onboarding_link().is_some() {
+            "Split & match"
+        } else {
+            "Split into sets"
+        };
+        div()
+            .relative()
+            .h(px(60.0))
+            .pt(px(24.0))
+            .flex()
+            .when(blocked, |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .top(px(4.0))
+                        .left(px(LABEL_W))
+                        .typ(META)
+                        .text_color(t.warn_text)
+                        .child(BAD_LINK),
+                )
+            })
+            .when(self.onboarding_video.is_some(), |d| {
+                let enabled = !blocked && self.ff.is_ok();
+                d.child(
+                    primary_button(t, "start-scan", label, 36.0, enabled).when(enabled, |d| {
+                        d.on_click(cx.listener(|this, _, _, cx| this.start_onboarding(cx)))
+                    }),
+                )
+            })
             .into_any_element()
     }
 
     fn render_recents(&self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let hover = t.bg_tile;
+        let rows = self.recents.iter().take(4).enumerate().map(|(i, r)| {
+            let path = r.path.clone();
+            let (group, link) = (format!("recent-{i}"), t.link);
+            div()
+                .id(("recent", i))
+                .group(group.clone())
+                .w_full()
+                .h(px(52.0))
+                .border_t_1()
+                .border_color(t.hairline)
+                .flex()
+                .items_center()
+                .gap(px(24.0))
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.open_recent(path.clone(), cx);
+                }))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis_middle()
+                        .typ(ROW)
+                        .group_hover(group, move |s| s.text_color(link))
+                        .child(r.name.clone()),
+                )
+                .child(
+                    figures(recent_summary(r))
+                        .typ(CONTROL)
+                        .text_color(t.ink_2),
+                )
+        });
         div()
+            .mt(px(56.0))
             .flex()
             .flex_col()
-            .child(section_label(t, "Recent").pb_1())
-            .children(self.recents.iter().take(5).enumerate().map(|(i, r)| {
-                let path = r.path.clone();
+            .child(
                 div()
-                    .when(i > 0, |d| d.border_t_1().border_color(t.hairline))
-                    .child(
-                        div()
-                            .id(("recent", i))
-                            .mx(px(-8.0))
-                            .px_2()
-                            .h(px(40.0))
-                            .rounded_md()
-                            .hover(|s| s.bg(hover))
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .gap_4()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.open_recent(path.clone(), cx);
-                            }))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_sm()
-                                    .text_color(t.text_primary)
-                                    .child(r.name.clone()),
-                            )
-                            .children(
-                                [
-                                    (56.0, count(r.set_count, "set")),
-                                    (64.0, count(r.game_count, "game")),
-                                    (56.0, format_hms(r.duration)),
-                                ]
-                                .map(|(w, text)| {
-                                    figures(text)
-                                        .w(px(w))
-                                        .flex()
-                                        .justify_end()
-                                        .text_xs()
-                                        .text_color(t.text_secondary)
-                                }),
-                            ),
-                    )
-            }))
+                    .pb(px(10.0))
+                    .typ(META)
+                    .text_color(t.ink_2)
+                    .child("Recent"),
+            )
+            .children(rows)
             .into_any_element()
     }
 
     pub(crate) fn render_scanning(&self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let name = self
-            .scanning_path
-            .as_deref()
-            .map(file_name)
-            .unwrap_or_default();
-        let (phase, overall, speed, eta, elapsed) = match &self.scan_progress {
-            Some(p) => (
-                p.phase.clone(),
-                p.overall,
-                p.speed,
-                p.eta_seconds,
-                p.elapsed_seconds,
-            ),
-            None => ("Starting".into(), 0.0, 0.0, None, 0.0),
-        };
-        let stat = |label: &'static str, value: SharedString| {
-            div()
-                .flex_1()
-                .flex()
-                .flex_col()
-                .gap(px(2.0))
-                .child(
-                    figures(value)
-                        .text_lg()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(t.text_primary),
-                )
-                .child(div().text_xs().text_color(t.text_secondary).child(label))
-        };
+        let name = self.scanning_path.as_deref().map(file_name);
+        let sentence = self.scan_progress.as_ref().map(scan_sentence);
+        let sentence = sentence.unwrap_or_else(|| vec![("Starting.".into(), false)]);
+        let parts: Vec<(&str, bool)> = sentence.iter().map(|(s, b)| (s.as_str(), *b)).collect();
+        let overall = self.scan_progress.as_ref().map_or(0.0, |p| p.overall);
 
-        div()
-            .size_full()
-            .relative()
-            .flex()
-            .items_center()
-            .justify_center()
+        let column = div()
             .child(
                 div()
-                    .w(px(CARD_W))
-                    .p_6()
-                    .rounded_xl()
-                    .bg(t.bg_surface)
-                    .border_1()
-                    .border_color(t.hairline)
+                    .typ(SHEET_TITLE)
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis_middle()
+                    .child(name.unwrap_or_default()),
+            )
+            .child(lead(t, &parts).mt(px(8.0)))
+            .child(progress_line(t, overall).mt(px(28.0)))
+            .child(
+                div()
+                    .mt(px(16.0))
                     .flex()
-                    .flex_col()
-                    .gap_5()
+                    .items_center()
+                    .justify_between()
                     .child(
                         div()
-                            .flex()
-                            .items_center()
-                            .gap_3()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_base()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(t.text_primary)
-                                    .child(name),
-                            )
-                            .child(
-                                button(t, "cancel-scan-btn", "Cancel").on_click(cx.listener(
-                                    |this, _, _, cx| this.cancel_scan(cx),
-                                )),
-                            ),
+                            .typ(META)
+                            .text_color(t.ink_2)
+                            .when(self.pending_startgg_url.is_some(), |d| {
+                                d.child("Then matching Start.gg bracket")
+                            }),
                     )
                     .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .text_xs()
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(6.0))
-                                            .text_color(t.text_primary)
-                                            .child(pulsing_dot("scan-dot", t.accent))
-                                            .child(phase),
-                                    )
-                                    .when(self.pending_startgg_url.is_some(), |d| {
-                                        d.child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(6.0))
-                                                .text_color(t.text_secondary)
-                                                .child(
-                                                    div()
-                                                        .font_weight(FontWeight::SEMIBOLD)
-                                                        .text_color(t.text_primary)
-                                                        .child("1 Scan"),
-                                                )
-                                                .child("→")
-                                                .child("2 Start.gg"),
-                                        )
-                                    }),
-                            )
-                            .child(progress_bar(t, overall.max(0.01), t.accent)),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .child(stat("Complete", format!("{:.0}%", overall * 100.0).into()))
-                            .child(stat(
-                                "Speed",
-                                if speed > 1.0 {
-                                    format!("{speed:.0}x").into()
-                                } else {
-                                    "–".into()
-                                },
-                            ))
-                            .child(stat("Elapsed", format_hms(elapsed).into()))
-                            .child(stat(
-                                "Left",
-                                eta.map(|e| format_hms(e).into())
-                                    .unwrap_or_else(|| "–".into()),
-                            )),
+                        text_action(t, "cancel-scan", "Cancel")
+                            .on_click(cx.listener(|this, _, _, cx| this.cancel_scan(cx))),
                     ),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .top_4()
-                    .right_4()
-                    .child(self.theme_toggle(t, cx)),
-            )
-            .into_any_element()
+            );
+        self.open_page(t, column, cx).into_any_element()
     }
+}
+
+/// 64 px row with a quiet label on the left.
+fn form_row(t: &Theme, label: &'static str) -> gpui::Div {
+    div()
+        .w_full()
+        .h(px(64.0))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .child(
+            div()
+                .w(px(LABEL_W))
+                .flex_shrink_0()
+                .typ(CONTROL)
+                .text_color(t.ink_2)
+                .child(label),
+        )
 }
 
 #[cfg(test)]
 mod tests {
-    use super::link_ready;
+    use super::*;
 
     #[test]
     fn only_event_or_bracket_links_are_ready() {
@@ -583,5 +397,29 @@ mod tests {
         assert!(!link_ready("https://www.start.gg/tournament/x"));
         assert!(!link_ready("https://example.com/tournament/x/event/y"));
         assert!(!link_ready(""));
+    }
+
+    #[test]
+    fn the_scan_sentence_grows_as_figures_come_in() {
+        let mut p = ScanProgress {
+            phase: "Reading the match timer".into(),
+            overall: 0.0,
+            phase_progress: 0.0,
+            scanned_to: 0.0,
+            speed: 0.0,
+            eta_seconds: None,
+            elapsed_seconds: 0.2,
+        };
+        let text = |p: &ScanProgress| -> String {
+            scan_sentence(p).iter().map(|(s, _)| s.as_str()).collect()
+        };
+        assert_eq!(text(&p), "Reading the match timer. ");
+        p.elapsed_seconds = 5.0;
+        assert_eq!(text(&p), "Reading the match timer. 0:05 so far.");
+        p.eta_seconds = Some(130.0);
+        p.speed = 41.3;
+        assert_eq!(text(&p), "Reading the match timer. 2:10 left at 41×.");
+        let strong: Vec<_> = scan_sentence(&p).into_iter().filter(|x| x.1).collect();
+        assert_eq!(strong.len(), 2);
     }
 }

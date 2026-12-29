@@ -1,7 +1,6 @@
 use gpui::RenderImage;
 use image::{Frame, RgbaImage};
 use smallvec::smallvec;
-use std::collections::HashMap;
 use std::sync::Arc;
 use vod_core::types::BgraFrame;
 
@@ -17,7 +16,6 @@ pub fn bgra_to_render_image(frame: &BgraFrame) -> Option<Arc<RenderImage>> {
 #[derive(Default)]
 pub struct TexturePool {
     current_video: Option<Arc<RenderImage>>,
-    thumbs: HashMap<String, Arc<RenderImage>>,
     edge_frames: Vec<Option<Arc<RenderImage>>>,
     garbage: Vec<Arc<RenderImage>>,
 }
@@ -33,20 +31,6 @@ impl TexturePool {
         self.current_video.clone()
     }
 
-    pub fn set_thumb(&mut self, key: String, img: Arc<RenderImage>) {
-        if let Some(old) = self.thumbs.insert(key, img) {
-            self.garbage.push(old);
-        }
-    }
-
-    pub fn has_thumb(&self, key: &str) -> bool {
-        self.thumbs.contains_key(key)
-    }
-
-    pub fn get_thumb(&self, key: &str) -> Option<Arc<RenderImage>> {
-        self.thumbs.get(key).cloned()
-    }
-
     pub fn set_edge_frames(&mut self, frames: Vec<Option<Arc<RenderImage>>>) {
         for old in self.edge_frames.drain(..).flatten() {
             self.garbage.push(old);
@@ -60,9 +44,6 @@ impl TexturePool {
 
     pub fn clear_all(&mut self) {
         if let Some(old) = self.current_video.take() {
-            self.garbage.push(old);
-        }
-        for (_, old) in self.thumbs.drain() {
             self.garbage.push(old);
         }
         for old in self.edge_frames.drain(..).flatten() {

@@ -14,3 +14,6 @@ gpui = "0.3.0"
 gpui_platform = { version = "0.3.0", features = ["font-kit", "wayland", "x11"] }
 image = { version = "0.25", default-features = false }
 smallvec = "1"
+
+[dev-dependencies]
+gpui = { version = "0.3.0", features = ["test-support"] }

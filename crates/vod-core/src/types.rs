@@ -186,6 +186,9 @@ pub struct Project {
     pub exports: Vec<ExportJob>,
     #[serde(default)]
     pub startgg_url: Option<String>,
+    /// Name of the matched bracket's tournament.
+    #[serde(default)]
+    pub tournament_name: Option<String>,
     pub updated_unix: i64,
 }
 
@@ -213,6 +216,7 @@ impl Project {
             export_mode: ExportMode::Fast,
             exports: Vec::new(),
             startgg_url: None,
+            tournament_name: None,
             updated_unix: now_unix(),
         }
     }
@@ -262,5 +266,23 @@ pub fn format_hms(secs: f64) -> String {
         format!("{hr}:{min:02}:{sec:02}")
     } else {
         format!("{min}:{sec:02}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn projects_saved_before_tournament_names_still_load() {
+        let mut p = Project::new("id".into(), "/v/a.mp4".into(), Media::default());
+        p.tournament_name = Some("Supernova 2026".into());
+        let mut json = serde_json::to_value(&p).unwrap();
+        let back: Project = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(back.tournament_name.as_deref(), Some("Supernova 2026"));
+
+        json.as_object_mut().unwrap().remove("tournament_name");
+        let old: Project = serde_json::from_value(json).unwrap();
+        assert_eq!(old.tournament_name, None);
     }
 }
