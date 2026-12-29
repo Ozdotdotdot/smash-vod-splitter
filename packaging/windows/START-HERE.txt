@@ -1,0 +1,9 @@
+Smash VOD Splitter
+
+1. Extract this entire folder (do not run from inside the zip).
+2. Double-click vod-splitter.exe.
+   (If Windows SmartScreen appears: click "More info" -> "Run anyway".)
+3. Drop a tournament VOD onto the window or click "Open Video...".
+4. Review flagged games/sets, adjust any cuts, and click "Export...".
+
+Your original video file is never modified.

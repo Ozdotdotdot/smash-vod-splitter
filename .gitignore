@@ -1,0 +1,12 @@
+/target
+**/*.rs.bk
+.DS_Store
+*.mp4
+*.mkv
+*.ts
+*.mov
+*.webm
+*.zip
+*.dmg
+*.app/
+dist/

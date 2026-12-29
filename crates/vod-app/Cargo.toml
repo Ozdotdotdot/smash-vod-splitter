@@ -1,0 +1,16 @@
+[package]
+name = "vod-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "vod-splitter"
+path = "src/main.rs"
+
+[dependencies]
+vod-core = { path = "../vod-core" }
+gpui = "0.3.0"
+gpui_platform = "0.3.0"
+image = { version = "0.25", default-features = false }
+smallvec = "1"
