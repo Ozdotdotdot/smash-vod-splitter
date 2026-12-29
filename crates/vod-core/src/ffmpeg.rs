@@ -342,7 +342,17 @@ impl Ffmpeg {
         if opts.keyframes {
             let mut kcmd = Command::new(&self.ffmpeg);
             configure_command(&mut kcmd);
-            kcmd.args(["-hide_banner", "-nostdin", "-v", "error", "-discard", "nokey"])
+            // `-copyts` keeps the true stream PTS across `-ss` chunk seeks; without it,
+            // `-c copy` re-zeroes timestamps to the prior keyframe and shifts chunks by up to 1 GOP.
+            kcmd.args([
+                "-hide_banner",
+                "-nostdin",
+                "-v",
+                "error",
+                "-copyts",
+                "-discard",
+                "nokey",
+            ])
                 .args(&source)
                 .args([
                     "-map",
@@ -362,6 +372,7 @@ impl Ffmpeg {
                 FfmpegError::Message("failed to open keyframe remux pipe".to_string())
             })?;
             args.extend([
+                "-copyts".into(),
                 "-fflags".into(),
                 "+igndts+nofillin".into(),
                 "-f".into(),
@@ -406,7 +417,7 @@ impl Ffmpeg {
             let res = read_yuv_stream(
                 &mut child,
                 keys_child.as_mut(),
-                opts.from,
+                -media.start_time,
                 w,
                 h,
                 frame_bytes,

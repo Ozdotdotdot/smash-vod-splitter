@@ -95,6 +95,9 @@ impl Span {
                 self.stop_seen = true;
             }
         }
+        if self.stop - changed > 1.25 {
+            self.stop_seen = true;
+        }
         if self.stop_seen {
             self.stop = changed + 0.5;
         }
