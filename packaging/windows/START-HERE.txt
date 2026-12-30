@@ -1,9 +1,19 @@
-Smash VOD Splitter
+Smash VOD Splitter (Windows x64)
 
-1. Extract this entire folder (do not run from inside the zip).
+1. Extract this entire zip folder first (do not run from inside the zip).
+   Keep the "ffmpeg" folder next to vod-splitter.exe — FFmpeg is already bundled,
+   so no separate downloads or installs are needed.
 2. Double-click vod-splitter.exe.
-   (If Windows SmartScreen appears: click "More info" -> "Run anyway".)
-3. Drop a tournament VOD onto the window or click "Open Video...".
-4. Review flagged games/sets, adjust any cuts, and click "Export...".
+   (Because the app is not code-signed yet, Windows SmartScreen may warn you:
+   click "More info" -> "Run anyway".)
+3. Drop your tournament VOD onto the left side (or click "Choose a video"),
+   paste the Start.gg bracket URL on the right, and click "Split tournament".
+4. Review any flagged sets/games, drag the green Start / amber End handles
+   (or click edge frames) to adjust cuts, press ? or Ctrl+K for keyboard shortcuts,
+   and click "Export".
 
-Your original video file is never modified.
+Fast mode copies video without re-encoding (finishes in seconds).
+Exact mode re-encodes with GPU acceleration when available (NVENC / QuickSync / AMF)
+for frame-exact cuts.
+
+Your original VOD file is never modified.

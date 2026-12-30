@@ -41,8 +41,25 @@ pub fn configure_command(cmd: &mut Command) -> &mut Command {
     cmd
 }
 
+/// Strips the Windows verbatim `\\?\` prefix for standard drive paths so relative joins
+/// (`../Resources/ffmpeg`) and FFmpeg `file:` inputs work cleanly.
+pub(crate) fn strip_verbatim(path: PathBuf) -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(s) = path.to_str() {
+            if let Some(rest) = s.strip_prefix(r"\\?\") {
+                if !rest.starts_with("UNC\\") {
+                    return PathBuf::from(rest);
+                }
+            }
+        }
+    }
+    path
+}
+
 pub fn input_arg(path: &Path) -> String {
-    format!("file:{}", path.display())
+    let clean = strip_verbatim(path.to_path_buf());
+    format!("file:{}", clean.display())
 }
 
 pub fn fmt_secs(t: f64) -> String {
@@ -71,7 +88,7 @@ impl Ffmpeg {
             }
         }
         if let Ok(exe) = std::env::current_exe() {
-            let real = std::fs::canonicalize(&exe).unwrap_or(exe);
+            let real = strip_verbatim(std::fs::canonicalize(&exe).unwrap_or(exe));
             if let Some(d) = real.parent() {
                 // macOS .app bundle: Contents/MacOS/vod-splitter -> Contents/Resources/ffmpeg
                 dirs.push(d.join("../Resources/ffmpeg"));

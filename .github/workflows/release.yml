@@ -1,0 +1,165 @@
+name: Build, Verify & Release
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    name: Windows x64 (MSVC + D3D11 + FFmpeg bundle)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run full workspace tests on real Windows
+        run: cargo test --workspace
+
+      - name: Download FFmpeg essentials for Windows bundling & verification
+        shell: pwsh
+        run: |
+          $ffZip = "$env:RUNNER_TEMP\ffmpeg-essentials.zip"
+          $ffDir = "$env:RUNNER_TEMP\ffmpeg-extracted"
+          Invoke-WebRequest -Uri "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip" -OutFile $ffZip
+          Expand-Archive -Path $ffZip -DestinationPath $ffDir -Force
+          $binDir = (Get-ChildItem -Path $ffDir -Recurse -Filter "ffmpeg.exe" | Select-Object -First 1).Directory.FullName
+          $rootDir = (Get-Item $binDir).Parent.FullName
+          foreach ($doc in @("LICENSE", "LICENSE.txt", "README.txt")) {
+            $src = Join-Path $rootDir $doc
+            if (Test-Path $src) { Copy-Item $src $binDir -Force }
+          }
+          "BUNDLE_FFMPEG_DIR=$binDir" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Build release Windows package with bundled FFmpeg
+        shell: pwsh
+        run: |
+          ./packaging/windows/build-windows.ps1
+          cargo build --release -p vod-core --bin vod-cli
+
+      - name: Verify Windows binary headers, DPI manifest, DLL imports, WinRT OCR & CLI scan
+        shell: pwsh
+        run: |
+          $stage = "dist\SmashVodSplitter-windows-x64"
+          $exe = Join-Path $stage "vod-splitter.exe"
+          $cli = "target\release\vod-cli.exe"
+          if (-not (Test-Path $exe)) { throw "Missing $exe" }
+          if (-not (Test-Path (Join-Path $stage "ffmpeg\ffmpeg.exe"))) { throw "Missing bundled ffmpeg.exe" }
+          if (-not (Test-Path (Join-Path $stage "ffmpeg\ffprobe.exe"))) { throw "Missing bundled ffprobe.exe" }
+
+          # Inspect PE headers & imports via MSVC dumpbin
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * -property installationPath
+          $dumpbin = Get-ChildItem -Path "$vsPath\VC\Tools\MSVC" -Recurse -Filter "dumpbin.exe" |
+            Where-Object { $_.FullName -match "Hostx64\\x64" } | Select-Object -First 1
+          if ($dumpbin) {
+            Write-Host "=== PE Subsystem ==="
+            $headers = & $dumpbin.FullName /headers $exe
+            $headers | Select-String "subsystem|machine" | ForEach-Object { Write-Host $_ }
+            if (-not ($headers | Select-String "Windows GUI")) {
+              throw "Expected Windows GUI subsystem (no console window)!"
+            }
+            Write-Host "=== DLL Dependents ==="
+            & $dumpbin.FullName /dependents $exe | Select-String "\.dll" | ForEach-Object { Write-Host $_ }
+          }
+
+          # Verify PerMonitorV2 DPI manifest is embedded in vod-splitter.exe
+          $bytes = [System.IO.File]::ReadAllBytes($exe)
+          $ascii = [System.Text.Encoding]::ASCII.GetString($bytes)
+          if (-not $ascii.Contains("PerMonitorV2")) {
+            throw "Embedded PerMonitorV2 DPI manifest not found in vod-splitter.exe!"
+          }
+          Write-Host "Verified embedded PerMonitorV2 DPI manifest."
+
+          # Verify WinRT OCR types load cleanly in PowerShell 5.1
+          powershell.exe -NoProfile -NonInteractive -Command '
+            Add-Type -AssemblyName System.Runtime.WindowsRuntime
+            $null = [Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType = WindowsRuntime]
+            $null = [Windows.Graphics.Imaging.BitmapDecoder, Windows.Graphics.Imaging, ContentType = WindowsRuntime]
+            Write-Host "WinRT OCR & BitmapDecoder loaded cleanly."
+          '
+
+          # Verify bundled ffmpeg + vod-cli end-to-end on a synthetic MP4 (including spaces & unicode)
+          $testDir = Join-Path $env:RUNNER_TEMP "vod-smoke"
+          New-Item -ItemType Directory -Force -Path $testDir | Out-Null
+          $testMp4 = Join-Path $testDir "Test Set #1 (café).mp4"
+          $ff = Join-Path $stage "ffmpeg\ffmpeg.exe"
+          & $ff -hide_banner -v error -f lavfi -i "color=c=black:s=1280x720:d=5" -c:v libx264 -pix_fmt yuv420p -y $testMp4
+          $env:VOD_SPLITTER_FFMPEG = (Join-Path $stage "ffmpeg")
+          & $cli scan $testMp4 | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "vod-cli scan failed on Windows" }
+          Write-Host "End-to-end Windows CLI scan with bundled FFmpeg + special-char path PASSED."
+
+          # Write SHA-256 checksum
+          $zip = "dist\SmashVodSplitter-windows-x64.zip"
+          $hash = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLower()
+          "$hash  SmashVodSplitter-windows-x64.zip" | Out-File -Encoding ascii "$zip.sha256"
+          Write-Host "SHA256: $hash"
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SmashVodSplitter-windows-x64
+          path: |
+            dist/SmashVodSplitter-windows-x64.zip
+            dist/SmashVodSplitter-windows-x64.zip.sha256
+
+  macos:
+    name: macOS arm64 (Metal)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run workspace tests
+        run: cargo test --workspace --release
+      - name: Build macOS .app & zip
+        run: |
+          ./packaging/macos/build-app.sh
+          shasum -a 256 dist/SmashVodSplitter-macos-arm64.zip > dist/SmashVodSplitter-macos-arm64.zip.sha256
+      - name: Upload macOS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SmashVodSplitter-macos-arm64
+          path: |
+            dist/SmashVodSplitter-macos-arm64.zip
+            dist/SmashVodSplitter-macos-arm64.zip.sha256
+
+  linux:
+    name: Linux x64 (Vulkan)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install GPUI Linux deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libfontconfig1-dev libvulkan-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libwayland-dev
+      - name: Run workspace tests & check
+        run: |
+          cargo test --workspace
+          cargo check --workspace --all-targets
+
+  release:
+    name: Publish GitHub Release
+    needs: [windows, macos, linux]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: artifacts/*

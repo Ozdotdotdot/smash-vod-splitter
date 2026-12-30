@@ -21,8 +21,11 @@ if ($env:BUNDLE_FFMPEG_DIR -and (Test-Path (Join-Path $env:BUNDLE_FFMPEG_DIR "ff
     New-Item -ItemType Directory -Force -Path $FfDst | Out-Null
     Copy-Item (Join-Path $env:BUNDLE_FFMPEG_DIR "ffmpeg.exe") $FfDst
     Copy-Item (Join-Path $env:BUNDLE_FFMPEG_DIR "ffprobe.exe") $FfDst
-    if (Test-Path (Join-Path $env:BUNDLE_FFMPEG_DIR "LICENSE.txt")) {
-        Copy-Item (Join-Path $env:BUNDLE_FFMPEG_DIR "LICENSE.txt") $FfDst
+    foreach ($doc in @("LICENSE", "LICENSE.txt", "README.txt")) {
+        $src = Join-Path $env:BUNDLE_FFMPEG_DIR $doc
+        if (Test-Path $src) {
+            Copy-Item $src $FfDst
+        }
     }
     Write-Host "Bundled ffmpeg.exe and ffprobe.exe"
 } else {
