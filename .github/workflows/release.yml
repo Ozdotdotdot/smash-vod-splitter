@@ -67,7 +67,12 @@ jobs:
               throw "Expected Windows GUI subsystem (no console window)!"
             }
             Write-Host "=== DLL Dependents ==="
-            & $dumpbin.FullName /dependents $exe | Select-String "\.dll" | ForEach-Object { Write-Host $_ }
+            $deps = & $dumpbin.FullName /dependents $exe | Select-String "\.dll"
+            $deps | ForEach-Object { Write-Host $_ }
+            if ($deps | Select-String -SimpleMatch "VCRUNTIME140") {
+              throw "Unexpected VCRUNTIME140.dll dependency — expected static CRT!"
+            }
+            Write-Host "Verified zero VCRUNTIME140.dll dependency (static CRT)."
           }
 
           # Verify PerMonitorV2 DPI manifest is embedded in vod-splitter.exe
