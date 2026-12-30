@@ -49,7 +49,9 @@ use crate::image_util::{TexturePool, bgra_to_render_image};
 use crate::popover::{Field, Popover};
 use crate::text_edit::TextInput;
 use crate::theme::{ROW, Theme, ThemeMode, TypeExt};
-use crate::timeline::{TimelineDrag, ribbon_hit, time_at};
+use crate::timeline::{
+    CutDelta, GHOST_DURATION, REFRAME_HOLD, TimelineDrag, ZoomView, ribbon_hit, time_at,
+};
 use crate::widgets::Anchor;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -150,6 +152,10 @@ struct VodSplitterApp {
     drag_cut: Option<(Edge, f64)>,
     /// Whether the player was playing when a timeline scrub began, so releasing resumes it.
     drag_was_playing: bool,
+    /// Animated viewport for the zoomed trim strip so re-centring glides instead of snapping.
+    zoom_view: Option<ZoomView>,
+    /// Recently committed cut slice, lingering briefly and fading out as the viewport re-frames.
+    cut_ghost: Option<(CutDelta, Instant)>,
 
     open_requests: OpenRequests,
 
@@ -275,6 +281,8 @@ impl VodSplitterApp {
             drag_offset: 0.0,
             drag_cut: None,
             drag_was_playing: false,
+            zoom_view: None,
+            cut_ghost: None,
             open_requests,
             onboarding_video: None,
             onboarding_size: 0,
@@ -586,6 +594,18 @@ impl VodSplitterApp {
                 self.status = None;
                 dirty = true;
             }
+        }
+
+        // 6. Drive smooth zoomed-timeline re-frame animation and fading cut-out ghost.
+        let now = Instant::now();
+        if self.zoom_view.as_ref().is_some_and(|v| v.is_animating(now)) {
+            dirty = true;
+        }
+        if let Some((_, at)) = self.cut_ghost {
+            if now.saturating_duration_since(at) >= GHOST_DURATION {
+                self.cut_ghost = None;
+            }
+            dirty = true;
         }
 
         // Released here and not in `render`, which does not run while the window is hidden.
@@ -959,6 +979,8 @@ impl VodSplitterApp {
         self.drag = TimelineDrag::None;
         self.drag_cut = None;
         self.drag_was_playing = false;
+        self.zoom_view = None;
+        self.cut_ghost = None;
         self.player = None;
         self.textures.clear_all();
         self.model = None;
@@ -1077,6 +1099,8 @@ impl VodSplitterApp {
             self.selected = sel;
             // The old item's frames must not pass for the new one's.
             self.textures.set_edge_frames(Vec::new());
+            self.zoom_view = self.target_zoom_window().map(ZoomView::snap);
+            self.cut_ghost = None;
             if auto_trim {
                 self.follow_selection_with_trim();
             }
@@ -1180,6 +1204,8 @@ impl VodSplitterApp {
 
     fn trim_selected(&mut self, edge: Edge, new_t: f64, cx: &mut Context<Self>) {
         let Some(sel) = self.selected.clone() else { return };
+        let old_range = self.selected_range();
+        let prev_win = self.zoom_window();
         let changed = if let Some(m) = &mut self.model {
             match &sel {
                 Selection::Game(id) => m.trim_game(id, edge, new_t),
@@ -1191,11 +1217,49 @@ impl VodSplitterApp {
         if changed {
             self.save_now();
             // The model may have stopped the cut short of `new_t`.
-            if let (Some((s, e)), Some(p)) = (self.selected_range(), &self.player) {
+            let new_range = self.selected_range();
+            if let (Some((s, e)), Some(p)) = (new_range, &self.player) {
                 p.seek(match edge {
                     Edge::Start => s,
                     Edge::End => e,
                 });
+            }
+            let now = Instant::now();
+            if let (Some((os, oe)), Some((ns, ne))) = (old_range, new_range) {
+                let (old_cut, new_cut) = match edge {
+                    Edge::Start => (os, ns),
+                    Edge::End => (oe, ne),
+                };
+                // Repeated nudges on the same edge keep the original anchor so the whole cut reads.
+                let from = self
+                    .cut_ghost
+                    .filter(|(g, at)| {
+                        g.edge == edge && now.saturating_duration_since(*at) < GHOST_DURATION
+                    })
+                    .map_or(old_cut, |(g, _)| g.from);
+                let removed = match edge {
+                    Edge::Start => new_cut > from,
+                    Edge::End => new_cut < from,
+                };
+                if (new_cut - from).abs() > 0.01 {
+                    self.cut_ghost = Some((
+                        CutDelta {
+                            from,
+                            to: new_cut,
+                            edge,
+                            removed,
+                            strength: 1.0,
+                            live: false,
+                        },
+                        now,
+                    ));
+                }
+            }
+            if let Some(target) = self.target_zoom_window() {
+                let view = self
+                    .zoom_view
+                    .get_or_insert_with(|| ZoomView::snap(prev_win.unwrap_or(target)));
+                view.reframe(target, now, REFRAME_HOLD);
             }
             self.refresh_edge_frames();
             cx.notify();
@@ -1468,17 +1532,36 @@ impl VodSplitterApp {
     }
 
     fn undo(&mut self, cx: &mut Context<Self>) {
+        let prev_sel = self.selected.clone();
+        let prev_win = self.zoom_window();
         if self.can_edit() && self.model.as_mut().is_some_and(|m| m.undo()) {
             // A message such as "Matched 3 sets" is about what was just taken back.
             self.status = None;
             self.after_edit(cx);
+            self.reframe_after_history(prev_sel, prev_win);
         }
     }
 
     fn redo(&mut self, cx: &mut Context<Self>) {
+        let prev_sel = self.selected.clone();
+        let prev_win = self.zoom_window();
         if self.can_edit() && self.model.as_mut().is_some_and(|m| m.redo()) {
             self.status = None;
             self.after_edit(cx);
+            self.reframe_after_history(prev_sel, prev_win);
+        }
+    }
+
+    /// Glides the zoomed viewport when undo/redo changed the selected item's bounds in place.
+    fn reframe_after_history(&mut self, prev_sel: Option<Selection>, prev_win: Option<(f64, f64)>) {
+        if self.selected == prev_sel {
+            if let Some(target) = self.target_zoom_window() {
+                let now = Instant::now();
+                let view = self
+                    .zoom_view
+                    .get_or_insert_with(|| ZoomView::snap(prev_win.unwrap_or(target)));
+                view.reframe(target, now, Duration::ZERO);
+            }
         }
     }
 
@@ -1537,12 +1620,20 @@ impl VodSplitterApp {
         })
     }
 
-    /// Time range of the zoomed strip. Follows the saved cut, so it holds still during a drag.
-    fn zoom_window(&self) -> Option<(f64, f64)> {
+    /// Target time range of the zoomed strip: the clip with ±30 s breathing room on each side.
+    fn target_zoom_window(&self) -> Option<(f64, f64)> {
         let (start, end) = self.selected_range()?;
         let dur = self.model.as_ref()?.project.media.duration;
         let from = (start - 30.0).max(0.0);
         Some((from, (end + 30.0).min(dur).max(from + 5.0)))
+    }
+
+    /// Displayed time range of the zoomed strip: glides smoothly after trims, holds still during a drag.
+    fn zoom_window(&self) -> Option<(f64, f64)> {
+        if let Some(view) = &self.zoom_view {
+            return Some(view.current(Instant::now()));
+        }
+        self.target_zoom_window()
     }
 
     /// Time under window position `x` on the strip that `drag` belongs to.
@@ -1573,6 +1664,17 @@ impl VodSplitterApp {
         self.drag_was_playing = self.player.as_ref().is_some_and(|p| p.is_playing());
         self.drag = drag;
         self.drag_cut = None;
+        if matches!(
+            drag,
+            TimelineDrag::ZoomScrub | TimelineDrag::ZoomStart | TimelineDrag::ZoomEnd
+        ) {
+            let now = Instant::now();
+            if let Some(view) = &mut self.zoom_view {
+                view.freeze(now);
+            } else if let Some(target) = self.target_zoom_window() {
+                self.zoom_view = Some(ZoomView::snap(target));
+            }
+        }
         match drag {
             TimelineDrag::Overview => {
                 self.seek(at);
@@ -1587,11 +1689,15 @@ impl VodSplitterApp {
                 }
             }
             TimelineDrag::ZoomStart => {
+                self.cut_ghost = None;
                 self.drag_offset = start - at;
+                self.drag_cut = Some((Edge::Start, start));
                 self.seek(start);
             }
             TimelineDrag::ZoomEnd => {
+                self.cut_ghost = None;
                 self.drag_offset = end - at;
+                self.drag_cut = Some((Edge::End, end));
                 self.seek(end);
             }
             _ => self.seek(at),

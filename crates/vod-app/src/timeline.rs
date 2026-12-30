@@ -1,16 +1,18 @@
 //! The set ribbon over the whole VOD, and the zoomed strip around one cut.
 
 use gpui::{
-    App, BorderStyle, Bounds, Hsla, IntoElement, MouseButton, MouseDownEvent, Pixels, SharedString,
-    TextAlign, TextRun, Window, canvas, div, fill, point, prelude::*, px, quad, relative, size,
-    transparent_black,
+    App, BorderStyle, Bounds, Corners, FontWeight, Hsla, IntoElement, MouseButton, MouseDownEvent,
+    PathBuilder, Pixels, SharedString, TextAlign, TextRun, Window, canvas, div, fill, point,
+    prelude::*, px, quad, relative, size, transparent_black,
 };
 use std::cell::Cell;
 use std::rc::Rc;
-use vod_core::model::Selection;
-use vod_core::types::{Game, Project};
+use std::time::{Duration, Instant};
+use vod_core::model::{Edge, Selection};
+use vod_core::types::{Game, Project, format_hms};
 
-use crate::theme::{RIBBON_NUM, Theme, with_alpha};
+use crate::theme::{RIBBON_NUM, Theme, ThemeMode, tabular, with_alpha};
+use crate::widgets::format_tenths;
 
 /// What the pointer grabbed on mouse-down. It keeps that until the button comes up, wherever the
 /// pointer goes, and nothing else (a file drag, another strip) can move the timelines meanwhile.
@@ -280,33 +282,436 @@ fn paint_ribbon(
     paint_playhead(window, t, x_of(data.playhead), bounds);
 }
 
-#[derive(Clone, Copy)]
-pub struct ZoomRange {
+/// Pause after a trim commits before the zoomed viewport glides to re-centre on the new cut.
+pub const REFRAME_HOLD: Duration = Duration::from_millis(140);
+/// Duration of the eased pan/zoom re-centre after a trim.
+pub const REFRAME_GLIDE: Duration = Duration::from_millis(380);
+/// How long the cut-out / extension ghost lingers after a trim before dissolving.
+pub const GHOST_DURATION: Duration = Duration::from_millis(900);
+
+/// Smoothly animated `(start, end)` viewport for the zoomed trim strip.
+///
+/// Holding briefly after mouse-up lets the user see their cut lock in before the ruler and handles
+/// glide smoothly to re-frame the clip with ±30 s margins.
+#[derive(Clone, Debug)]
+pub struct ZoomView {
+    from: (f64, f64),
+    to: (f64, f64),
+    started: Instant,
+    hold: Duration,
+    glide: Duration,
+}
+
+impl ZoomView {
+    pub fn snap(range: (f64, f64)) -> Self {
+        Self {
+            from: range,
+            to: range,
+            started: Instant::now(),
+            hold: Duration::ZERO,
+            glide: Duration::ZERO,
+        }
+    }
+
+    pub fn current(&self, now: Instant) -> (f64, f64) {
+        if self.glide.is_zero()
+            || ((self.from.0 - self.to.0).abs() < 1e-4 && (self.from.1 - self.to.1).abs() < 1e-4)
+        {
+            return self.to;
+        }
+        let elapsed = now.saturating_duration_since(self.started);
+        if elapsed <= self.hold {
+            return self.from;
+        }
+        let t = ((elapsed - self.hold).as_secs_f64() / self.glide.as_secs_f64()).clamp(0.0, 1.0);
+        // Cubic ease-out: crisp start, soft landing.
+        let eased = 1.0 - (1.0 - t).powi(3);
+        (
+            self.from.0 + (self.to.0 - self.from.0) * eased,
+            self.from.1 + (self.to.1 - self.from.1) * eased,
+        )
+    }
+
+    pub fn is_animating(&self, now: Instant) -> bool {
+        if self.glide.is_zero() {
+            return false;
+        }
+        if (self.from.0 - self.to.0).abs() < 1e-4 && (self.from.1 - self.to.1).abs() < 1e-4 {
+            return false;
+        }
+        now.saturating_duration_since(self.started) < self.hold + self.glide
+    }
+
+    pub fn reframe(&mut self, target: (f64, f64), now: Instant, hold: Duration) {
+        let cur = self.current(now);
+        if (cur.0 - target.0).abs() < 0.01 && (cur.1 - target.1).abs() < 0.01 {
+            self.from = target;
+            self.to = target;
+            self.started = now;
+            self.hold = Duration::ZERO;
+            self.glide = Duration::ZERO;
+            return;
+        }
+        self.from = cur;
+        self.to = target;
+        self.started = now;
+        self.hold = hold;
+        self.glide = REFRAME_GLIDE;
+    }
+
+    /// Locks the viewport where it is right now so a drag never fights the pointer.
+    pub fn freeze(&mut self, now: Instant) {
+        let cur = self.current(now);
+        self.from = cur;
+        self.to = cur;
+        self.started = now;
+        self.hold = Duration::ZERO;
+        self.glide = Duration::ZERO;
+    }
+}
+
+/// The region between an old cut and a new (or live dragged) cut.
+#[derive(Clone, Copy, Debug)]
+pub struct CutDelta {
+    pub from: f64,
+    pub to: f64,
+    pub edge: Edge,
+    /// `true` when footage is being cut out (trimmed inward); `false` when extending outward.
+    pub removed: bool,
+    /// Visual strength in `0.0..=1.0` (`1.0` while dragging, fading out after commit).
+    pub strength: f32,
+    /// `true` during an active handle drag (shows the live delta pill on the ruler).
+    pub live: bool,
+}
+
+pub struct ZoomStrip {
     pub win_start: f64,
     pub win_end: f64,
     pub cut_start: f64,
     pub cut_end: f64,
+    pub playhead: f64,
+    pub accent: Hsla,
+    pub active_drag: TimelineDrag,
+    pub delta: Option<CutDelta>,
+    /// Internal game edges when a Set is selected.
+    pub inner_cuts: Vec<f64>,
+    /// Other games that overlap the ±30 s margins.
+    pub neighbors: Vec<(f64, f64)>,
 }
 
-const HANDLE_W: f32 = 5.0;
-/// Width of the invisible grab zone centred on each handle.
-const GRAB_W: f32 = 12.0;
+const RULER_H: f32 = 16.0;
+const TRACK_H: f32 = 30.0;
+pub const ZOOM_H: f32 = RULER_H + TRACK_H;
+const HANDLE_W: f32 = 9.0;
+/// Width of the invisible grab zone centred over each caliper handle.
+const GRAB_W: f32 = 18.0;
 
-/// Strip around the current cut, with draggable green Start and amber End handles.
+/// Picks a clean round interval in seconds so ruler labels stay roughly 95-140 px apart.
+fn ruler_step(span: f64, width: f32) -> f64 {
+    let target_ticks = (width / 110.0).max(2.0) as f64;
+    let raw = span / target_ticks;
+    const STEPS: [f64; 10] = [1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0];
+    STEPS
+        .iter()
+        .copied()
+        .find(|&s| s >= raw)
+        .unwrap_or(600.0)
+}
+
+/// Paints 45-degree `/` diagonal hatch lines inside `[rx0, rx1] × [ry0, ry1]`, anchored to
+/// `anchor_x` so dragging a handle uncovers a stationary pattern instead of shimmering.
+fn paint_hatch(
+    window: &mut Window,
+    (rx0, rx1): (f32, f32),
+    (ry0, ry1): (f32, f32),
+    anchor_x: f32,
+    spacing: f32,
+    color: Hsla,
+) {
+    if rx1 - rx0 < 1.0 || ry1 - ry0 < 1.0 {
+        return;
+    }
+    let h = ry1 - ry0;
+    let k_min = rx0 - anchor_x;
+    let k_max = (rx1 - anchor_x) + h;
+    let mut k = (k_min / spacing).ceil() * spacing;
+    let mut pb = PathBuilder::stroke(px(1.0));
+    let mut drew = false;
+    while k <= k_max {
+        let ya = ry0.max(ry0 + anchor_x + k - rx1);
+        let yb = ry1.min(ry0 + anchor_x + k - rx0);
+        if yb > ya + 0.5 {
+            let xa = anchor_x + k - (ya - ry0);
+            let xb = anchor_x + k - (yb - ry0);
+            pb.move_to(point(px(xa), px(ya)));
+            pb.line_to(point(px(xb), px(yb)));
+            drew = true;
+        }
+        k += spacing;
+    }
+    if drew {
+        if let Ok(path) = pb.build() {
+            window.paint_path(path, color);
+        }
+    }
+}
+
+/// Paints a dashed vertical hairline at `x` from `y0` to `y1`.
+fn paint_dashed_vline(window: &mut Window, x: f32, y0: f32, y1: f32, color: Hsla) {
+    let mut pb = PathBuilder::stroke(px(1.25)).dash_array(&[px(3.0), px(2.5)]);
+    pb.move_to(point(px(x), px(y0)));
+    pb.line_to(point(px(x), px(y1)));
+    if let Ok(path) = pb.build() {
+        window.paint_path(path, color);
+    }
+}
+
+/// Paints one tactile caliper handle (outer corners rounded, two centred grip ticks).
+fn paint_handle(
+    window: &mut Window,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    is_start: bool,
+    color: Hsla,
+    active: bool,
+) {
+    let r = px(3.0);
+    let zero = px(0.0);
+    let radii = if is_start {
+        Corners {
+            top_left: r,
+            top_right: zero,
+            bottom_right: zero,
+            bottom_left: r,
+        }
+    } else {
+        Corners {
+            top_left: zero,
+            top_right: r,
+            bottom_right: r,
+            bottom_left: zero,
+        }
+    };
+    window.paint_quad(fill(rect(x, y, w, h), color).corner_radii(radii));
+    if active {
+        // Subtle inner highlight rim while held.
+        let rim = quad(
+            rect(x, y, w, h),
+            radii,
+            transparent_black(),
+            px(1.0),
+            hsla_white(0.45),
+            BorderStyle::default(),
+        );
+        window.paint_quad(rim);
+    }
+    // Two vertical grip ticks centred in the handle.
+    let grip_h = 10.0_f32.min(h - 8.0).max(4.0);
+    let gy = y + (h - grip_h) / 2.0;
+    let cx = x + w / 2.0;
+    let grip = hsla_black(0.50);
+    window.paint_quad(fill(rect((cx - 1.75).round(), gy, 1.0, grip_h), grip));
+    window.paint_quad(fill(rect((cx + 0.75).round(), gy, 1.0, grip_h), grip));
+}
+
+fn hsla_white(a: f32) -> Hsla {
+    Hsla {
+        h: 0.0,
+        s: 0.0,
+        l: 1.0,
+        a,
+    }
+}
+
+fn hsla_black(a: f32) -> Hsla {
+    Hsla {
+        h: 0.0,
+        s: 0.0,
+        l: 0.0,
+        a,
+    }
+}
+
+fn paint_ruler_ticks(
+    window: &mut Window,
+    cx: &mut App,
+    t: &Theme,
+    strip: &ZoomStrip,
+    ox: f32,
+    oy: f32,
+    bw: f32,
+    x_of: &impl Fn(f64) -> f32,
+) {
+    let span = (strip.win_end - strip.win_start).max(1.0);
+    let step = ruler_step(span, bw);
+    let half = step * 0.5;
+
+    // Hairline separating ruler from track.
+    window.paint_quad(fill(rect(ox, oy + RULER_H - 1.0, bw, 1.0), t.hairline));
+
+    let mut base_font = window.text_style().font();
+    base_font.weight = FontWeight::MEDIUM;
+    base_font.features = tabular();
+
+    // Major and minor ticks.
+    let first_half = (strip.win_start / half).ceil() as i64;
+    let last_half = (strip.win_end / half).floor() as i64;
+    for k in first_half..=last_half {
+        let tm = k as f64 * half;
+        if tm < strip.win_start || tm > strip.win_end {
+            continue;
+        }
+        let x = x_of(tm).round();
+        let is_major = k % 2 == 0;
+        let tick_h = if is_major { 5.0 } else { 3.0 };
+        let tick_color = if is_major {
+            t.hairline_strong
+        } else {
+            t.hairline
+        };
+        window.paint_quad(fill(
+            rect(x, oy + RULER_H - 1.0 - tick_h, 1.0, tick_h),
+            tick_color,
+        ));
+        if is_major {
+            let label: SharedString = format_hms(tm).into();
+            let run = TextRun {
+                len: label.len(),
+                font: base_font.clone(),
+                color: t.ink_2,
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            let shaped = window
+                .text_system()
+                .shape_line(label, px(10.5), &[run], None);
+            let lw = f32::from(shaped.width());
+            let lx = x + 3.0;
+            if lx + lw <= ox + bw - 2.0 {
+                let _ = shaped.paint(
+                    point(px(lx), px(oy + 1.0)),
+                    px(13.0),
+                    TextAlign::Left,
+                    None,
+                    window,
+                    cx,
+                );
+            }
+        }
+    }
+}
+
+/// Live timestamp + clip-length delta pill painted on top of the ruler & playhead while dragging.
+fn paint_drag_pill(
+    window: &mut Window,
+    cx: &mut App,
+    t: &Theme,
+    delta: CutDelta,
+    ox: f32,
+    oy: f32,
+    bw: f32,
+    x_of: &impl Fn(f64) -> f32,
+) {
+    let time_str = format_tenths(delta.to);
+    let clip_change = match delta.edge {
+        Edge::Start => delta.from - delta.to,
+        Edge::End => delta.to - delta.from,
+    };
+    let (delta_str, delta_color, border_color) = if clip_change.abs() < 0.05 {
+        ("  0.0s".to_string(), t.ink_2, t.hairline_strong)
+    } else if clip_change < 0.0 {
+        (format!("  −{:.1}s", -clip_change), t.danger, t.danger)
+    } else {
+        (format!("  +{:.1}s", clip_change), t.ok, t.ok)
+    };
+    let full: SharedString = format!("{time_str}{delta_str}").into();
+    let mut bold = window.text_style().font();
+    bold.weight = FontWeight::SEMIBOLD;
+    bold.features = tabular();
+    let runs = [
+        TextRun {
+            len: time_str.len(),
+            font: bold.clone(),
+            color: t.ink,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        },
+        TextRun {
+            len: delta_str.len(),
+            font: bold,
+            color: delta_color,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        },
+    ];
+    let shaped = window
+        .text_system()
+        .shape_line(full, px(10.5), &runs, None);
+    let pad_x = 6.0;
+    let pill_w = f32::from(shaped.width()) + pad_x * 2.0;
+    let pill_h = RULER_H - 1.0;
+    let center_x = x_of(delta.to);
+    let pill_x = (center_x - pill_w / 2.0).clamp(ox + 1.0, (ox + bw - pill_w - 1.0).max(ox));
+    let pill = rect(pill_x, oy, pill_w, pill_h);
+    window.paint_quad(fill(pill, t.sheet).corner_radii(px(3.0)));
+    window.paint_quad(quad(
+        pill,
+        px(3.0),
+        transparent_black(),
+        px(1.0),
+        with_alpha(border_color, 0.7),
+        BorderStyle::default(),
+    ));
+    let _ = shaped.paint(
+        point(px(pill_x + pad_x), px(oy + 1.0)),
+        px(13.0),
+        TextAlign::Left,
+        None,
+        window,
+        cx,
+    );
+}
+
+/// Playhead on the zoomed strip: crisp line across ruler + track with a small top triangle cap.
+fn paint_zoom_playhead(window: &mut Window, t: &Theme, x: f32, bounds: Bounds<Pixels>) {
+    let (left, top) = (f32::from(bounds.left()), f32::from(bounds.top()));
+    let right = f32::from(bounds.right());
+    let h = f32::from(bounds.size.height);
+    let cx = x.clamp(left + 1.0, (right - 1.0).max(left + 1.0));
+    window.paint_quad(fill(
+        rect(cx - 1.75, top, 3.5, h),
+        with_alpha(t.canvas, 0.75),
+    ));
+    window.paint_quad(fill(rect(cx - 0.75, top, 1.5, h), t.ink));
+    // Small downward triangle cap on the ruler edge.
+    let mut cap = PathBuilder::fill();
+    cap.move_to(point(px(cx - 3.5), px(top)));
+    cap.line_to(point(px(cx + 3.5), px(top)));
+    cap.line_to(point(px(cx), px(top + 4.5)));
+    cap.close();
+    if let Ok(path) = cap.build() {
+        window.paint_path(path, t.ink);
+    }
+}
+
+/// Strip around the current cut: live time ruler, hatched excluded zones, tinted kept caliper,
+/// cut-out / extension preview delta, and draggable Start/End handles.
 pub fn render_zoomed_timeline(
     theme: &Theme,
-    range: ZoomRange,
-    playhead: f64,
+    strip: ZoomStrip,
     bounds_ref: Rc<Cell<Bounds<Pixels>>>,
     on_grab: impl Fn(TimelineDrag, Pixels, &mut App) + Clone + 'static,
 ) -> impl IntoElement {
     let t = *theme;
-    let ZoomRange {
-        win_start,
-        win_end,
-        cut_start,
-        cut_end,
-    } = range;
+    let win_start = strip.win_start;
+    let win_end = strip.win_end;
+    let cut_start = strip.cut_start;
+    let cut_end = strip.cut_end;
     let span = (win_end - win_start).max(1.0);
     let grab_strip = on_grab.clone();
 
@@ -321,7 +726,7 @@ pub fn render_zoomed_timeline(
         div()
             .id(id)
             .absolute()
-            .top_0()
+            .top(px(RULER_H))
             .bottom_0()
             .left(relative(at))
             .ml(px(shift))
@@ -337,8 +742,8 @@ pub fn render_zoomed_timeline(
         .id("zoomed-timeline")
         .w_full()
         .flex_shrink_0()
-        .h(px(28.0))
-        .bg(t.row_hover)
+        .h(px(ZOOM_H))
+        .bg(t.canvas)
         .overflow_hidden()
         .relative()
         .cursor_pointer()
@@ -348,26 +753,126 @@ pub fn render_zoomed_timeline(
         .child(
             canvas(
                 move |bounds, _, _| bounds_ref.set(bounds),
-                move |bounds, _, window, _| {
+                move |bounds, _, window, cx| {
                     let (ox, oy) = (f32::from(bounds.origin.x), f32::from(bounds.origin.y));
                     let bw = f32::from(bounds.size.width).max(1.0);
-                    let bh = f32::from(bounds.size.height).max(1.0);
+                    let ty = oy + RULER_H;
+                    let th = TRACK_H;
                     let x_of = |at: f64| {
-                        ox + (((at - win_start) / span).clamp(0.0, 1.0) as f32) * bw
+                        ox + (((at - strip.win_start) / span).clamp(0.0, 1.0) as f32) * bw
                     };
+                    let dark = t.mode == ThemeMode::Dark;
 
-                    let (x0, x1) = (x_of(cut_start), x_of(cut_end));
-                    let kept = rect(x0, oy, (x1 - x0).max(2.0), bh);
-                    window.paint_quad(fill(kept, t.row_selected));
+                    // 1. Excluded (cut-out) track backdrop + quiet diagonal hatch.
+                    let excl_bg = if dark {
+                        hsla_black(0.38)
+                    } else {
+                        hsla_black(0.065)
+                    };
+                    let excl_hatch = with_alpha(t.ink, if dark { 0.08 } else { 0.09 });
+                    window.paint_quad(fill(rect(ox, ty, bw, th), excl_bg));
 
-                    // The handles sit just outside the kept range and are clamped into the strip.
-                    let start_x = (x0 - HANDLE_W).max(ox);
-                    let end_x = x1.min(ox + bw - HANDLE_W);
-                    window.paint_quad(fill(rect(start_x, oy, HANDLE_W, bh), t.ok));
-                    window.paint_quad(fill(rect(end_x, oy, HANDLE_W, bh), t.warn_dot));
+                    let x0 = x_of(strip.cut_start);
+                    let x1 = x_of(strip.cut_end).max(x0 + 2.0);
+                    paint_hatch(window, (ox, x0), (ty, ty + th), ox, 8.0, excl_hatch);
+                    paint_hatch(window, (x1, ox + bw), (ty, ty + th), ox, 8.0, excl_hatch);
 
-                    if (win_start..=win_end).contains(&playhead) {
-                        paint_playhead(window, &t, x_of(playhead), bounds);
+                    // 2. Quiet neighbour game silhouettes inside the margins for spatial context.
+                    let neigh_fill = with_alpha(t.ink, if dark { 0.055 } else { 0.055 });
+                    for &(ns, ne) in &strip.neighbors {
+                        let nx0 = x_of(ns);
+                        let nx1 = x_of(ne);
+                        if nx1 - nx0 > 2.0 {
+                            window.paint_quad(fill(rect(nx0, ty + 4.0, nx1 - nx0, th - 8.0), neigh_fill));
+                            window.paint_quad(fill(rect(nx0, ty + 4.0, nx1 - nx0, 1.0), t.hairline_strong));
+                        }
+                    }
+
+                    // 3. Kept clip region: opaque base + set colour tint + internal game dividers.
+                    let kept = rect(x0, ty, (x1 - x0).max(2.0), th);
+                    window.paint_quad(fill(kept, t.canvas));
+                    window.paint_quad(fill(
+                        kept,
+                        with_alpha(strip.accent, if dark { 0.20 } else { 0.14 }),
+                    ));
+                    for &ic in &strip.inner_cuts {
+                        let ix = x_of(ic).round();
+                        if ix > x0 + 1.0 && ix < x1 - 1.0 {
+                            window.paint_quad(fill(
+                                rect(ix, ty + 2.0, 1.0, th - 4.0),
+                                with_alpha(t.canvas, 0.7),
+                            ));
+                        }
+                    }
+
+                    // 4. Cut-out / extension delta wedge (live during drag, fading after commit).
+                    if let Some(d) = strip.delta {
+                        let da = x_of(d.from.min(d.to));
+                        let db = x_of(d.from.max(d.to));
+                        let s = d.strength.clamp(0.0, 1.0);
+                        if db - da > 0.75 && s > 0.01 {
+                            if d.removed {
+                                window.paint_quad(fill(
+                                    rect(da, ty, db - da, th),
+                                    with_alpha(t.danger, (if dark { 0.28 } else { 0.20 }) * s),
+                                ));
+                                paint_hatch(
+                                    window,
+                                    (da, db),
+                                    (ty, ty + th),
+                                    ox,
+                                    7.0,
+                                    with_alpha(t.danger, (if dark { 0.50 } else { 0.42 }) * s),
+                                );
+                            } else {
+                                window.paint_quad(fill(
+                                    rect(da, ty, db - da, th),
+                                    with_alpha(t.ok, (if dark { 0.24 } else { 0.18 }) * s),
+                                ));
+                            }
+                            let ghost_x = x_of(d.from);
+                            let ghost_color = with_alpha(
+                                if d.removed { t.danger } else { t.ok },
+                                0.70 * s,
+                            );
+                            paint_dashed_vline(window, ghost_x, ty, ty + th, ghost_color);
+                        }
+                    }
+
+                    // 5. Crisp top & bottom caliper rails binding Start and End into one clip frame.
+                    let rail_color = match strip.active_drag {
+                        TimelineDrag::ZoomStart => t.ok,
+                        TimelineDrag::ZoomEnd => t.warn_dot,
+                        _ => with_alpha(strip.accent, 0.85),
+                    };
+                    let rail_w = (x1 - x0).max(2.0);
+                    window.paint_quad(fill(rect(x0, ty, rail_w, 2.0), rail_color));
+                    window.paint_quad(fill(rect(x0, ty + th - 2.0, rail_w, 2.0), rail_color));
+
+                    // 6. Tactile caliper handles (flush against outer edges of kept clip).
+                    let start_active = strip.active_drag == TimelineDrag::ZoomStart;
+                    let end_active = strip.active_drag == TimelineDrag::ZoomEnd;
+                    let sw = if start_active { HANDLE_W + 1.0 } else { HANDLE_W };
+                    let ew = if end_active { HANDLE_W + 1.0 } else { HANDLE_W };
+                    let start_x = (x0 - sw).max(ox);
+                    let end_x = x1.min(ox + bw - ew);
+                    paint_handle(window, start_x, ty, sw, th, true, t.ok, start_active);
+                    paint_handle(window, end_x, ty, ew, th, false, t.warn_dot, end_active);
+
+                    // 7. Bottom hairline framing the strip.
+                    window.paint_quad(fill(rect(ox, ty + th - 1.0, bw, 1.0), t.hairline));
+
+                    // 8. Time ruler ticks.
+                    paint_ruler_ticks(window, cx, &t, &strip, ox, oy, bw, &x_of);
+
+                    // 9. Playhead across ruler and track.
+                    if (strip.win_start..=strip.win_end).contains(&strip.playhead) {
+                        paint_zoom_playhead(window, &t, x_of(strip.playhead), bounds);
+                    }
+
+                    // 10. Live drag delta pill floats cleanly above the playhead.
+                    if let Some(delta) = strip.delta.filter(|d| d.live) {
+                        paint_drag_pill(window, cx, &t, delta, ox, oy, bw, &x_of);
                     }
                 },
             )
@@ -381,6 +886,43 @@ pub fn render_zoomed_timeline(
 mod tests {
     use super::*;
     use crate::tests::project;
+
+    #[test]
+    fn zoom_view_holds_then_glides_with_ease_out() {
+        let t0 = Instant::now();
+        let mut z = ZoomView::snap((0.0, 200.0));
+        assert!(!z.is_animating(t0));
+        z.reframe((20.0, 200.0), t0, REFRAME_HOLD);
+        assert!(z.is_animating(t0));
+        // During the hold beat, viewport stays anchored at the old frame.
+        assert_eq!(z.current(t0 + Duration::from_millis(100)), (0.0, 200.0));
+        // Mid-glide, cubic ease-out is well past halfway (u=0.5 -> 1 - 0.125 = 0.875).
+        let mid = z.current(t0 + REFRAME_HOLD + REFRAME_GLIDE / 2);
+        assert!((mid.0 - 17.5).abs() < 0.1, "expected ~17.5, got {}", mid.0);
+        // After hold + glide, animation lands cleanly on target and stops.
+        let done = t0 + REFRAME_HOLD + REFRAME_GLIDE + Duration::from_millis(5);
+        assert_eq!(z.current(done), (20.0, 200.0));
+        assert!(!z.is_animating(done));
+    }
+
+    #[test]
+    fn zoom_view_freeze_locks_mid_animation() {
+        let t0 = Instant::now();
+        let mut z = ZoomView::snap((0.0, 200.0));
+        z.reframe((40.0, 200.0), t0, Duration::ZERO);
+        let t_mid = t0 + REFRAME_GLIDE / 2;
+        let expected = z.current(t_mid);
+        z.freeze(t_mid);
+        assert!(!z.is_animating(t_mid));
+        assert_eq!(z.current(t_mid + Duration::from_secs(5)), expected);
+    }
+
+    #[test]
+    fn ruler_step_picks_readable_intervals() {
+        assert_eq!(ruler_step(60.0, 660.0), 10.0);
+        assert_eq!(ruler_step(240.0, 880.0), 30.0);
+        assert_eq!(ruler_step(900.0, 880.0), 120.0);
+    }
 
     #[test]
     fn pointer_maps_to_time_and_stops_at_the_strip() {

@@ -5,6 +5,7 @@ use gpui::{
     px,
 };
 use std::rc::Rc;
+use std::time::Instant;
 use vod_core::model::{Edge, SAME_TIME, Selection};
 use vod_core::types::{ExportState, Game, Media, VodSet, format_hms};
 
@@ -14,7 +15,10 @@ use crate::popover::{Field, Popover};
 use crate::theme::{
     CAPTION_TITLE, CONTROL, META, RIBBON_NUM, ROW, Theme, TypeExt, on_media, tabular,
 };
-use crate::timeline::{Ribbon, TimelineDrag, ZoomRange, render_ribbon, render_zoomed_timeline};
+use crate::timeline::{
+    CutDelta, GHOST_DURATION, Ribbon, TimelineDrag, ZoomStrip, render_ribbon,
+    render_zoomed_timeline,
+};
 use crate::widgets::{
     anchor_probe, colored_action, count, dot, figures, format_tenths, icon_button, matchup,
     primary_button, pulsing_dot, text_action, text_tab,
@@ -25,7 +29,7 @@ pub const PANE_W: f32 = 380.0;
 const TOP_BAR_H: f32 = 44.0;
 const TRANSPORT_H: f32 = 44.0;
 const CAPTION_H: f32 = 60.0;
-const DRAWER_H: f32 = 160.0;
+const DRAWER_H: f32 = 176.0;
 /// Top bar, ribbon, transport and caption: what the stage leaves room for.
 const FIXED_H: f32 = TOP_BAR_H + 52.0 + TRANSPORT_H + CAPTION_H;
 
@@ -784,18 +788,98 @@ impl VodSplitterApp {
         playhead: f64,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
+        let (orig_start, orig_end) = self.selected_range()?;
         let (start, end) = self.shown_range()?;
         let (win_start, win_end) = self.zoom_window()?;
+        let m = self.model.as_ref()?;
+        let sel = self.selected.as_ref()?;
+
+        let accent = match sel {
+            Selection::Set(id) => m
+                .project
+                .sets
+                .iter()
+                .position(|s| &s.id == id)
+                .map_or(t.ink_2, |i| t.set_color(i)),
+            Selection::Game(id) => m
+                .project
+                .games
+                .iter()
+                .find(|g| &g.id == id)
+                .and_then(|g| g.set_id.as_ref())
+                .and_then(|sid| m.project.sets.iter().position(|s| &s.id == sid))
+                .map_or(t.ink_2, |i| t.set_color(i)),
+        };
+
+        let mut inner_cuts = Vec::new();
+        let mut neighbors = Vec::new();
+        match sel {
+            Selection::Set(id) => {
+                for g in &m.project.games {
+                    if g.set_id.as_deref() == Some(id.as_str()) {
+                        if g.start > start + 0.2 && g.start < end - 0.2 {
+                            inner_cuts.push(g.start);
+                        }
+                        if g.end > start + 0.2 && g.end < end - 0.2 {
+                            inner_cuts.push(g.end);
+                        }
+                    } else if g.end > win_start && g.start < win_end {
+                        neighbors.push((g.start, g.end));
+                    }
+                }
+            }
+            Selection::Game(id) => {
+                for g in &m.project.games {
+                    if &g.id != id && g.end > win_start && g.start < win_end {
+                        neighbors.push((g.start, g.end));
+                    }
+                }
+            }
+        }
+
+        let delta = if let Some((edge, live_t)) = self.drag_cut {
+            let from = match edge {
+                Edge::Start => orig_start,
+                Edge::End => orig_end,
+            };
+            let removed = match edge {
+                Edge::Start => live_t > from,
+                Edge::End => live_t < from,
+            };
+            Some(CutDelta {
+                from,
+                to: live_t,
+                edge,
+                removed,
+                strength: 1.0,
+                live: true,
+            })
+        } else if let Some((mut ghost, at)) = self.cut_ghost {
+            let u = (Instant::now().saturating_duration_since(at).as_secs_f32()
+                / GHOST_DURATION.as_secs_f32())
+            .clamp(0.0, 1.0);
+            ghost.strength = (1.0 - u * u).max(0.0);
+            ghost.live = false;
+            (ghost.strength > 0.01).then_some(ghost)
+        } else {
+            None
+        };
+
         let weak = cx.entity().downgrade();
         let strip = render_zoomed_timeline(
             t,
-            ZoomRange {
+            ZoomStrip {
                 win_start,
                 win_end,
                 cut_start: start,
                 cut_end: end,
+                playhead,
+                accent,
+                active_drag: self.drag,
+                delta,
+                inner_cuts,
+                neighbors,
             },
-            playhead,
             Rc::clone(&self.zoom_bounds),
             move |drag, x, cx| {
                 let _ = weak.update(cx, |app, cx| app.grab_timeline(drag, x, 1, cx));
@@ -1008,7 +1092,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(stage_height(1000.0, 860.0, &hd, false), 562.0);
-        assert_eq!(stage_height(1000.0, 860.0, &hd, true), 500.0);
+        assert_eq!(stage_height(1000.0, 860.0, &hd, true), 484.0);
         assert_eq!(stage_height(1000.0, 300.0, &hd, true), 200.0);
         assert_eq!(stage_height(1000.0, 860.0, &Media::default(), false), 562.0);
     }
