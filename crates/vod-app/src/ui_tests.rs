@@ -76,8 +76,8 @@ fn game(id: &str) -> Option<Selection> {
 /// First row of the set list, under the bar and tabs. Far enough right that no popover covers it.
 const FIRST_ROW: (f32, f32) = (1340.0, 44.0 + 44.0 + 20.0);
 const SECOND_ROW: (f32, f32) = (1340.0, FIRST_ROW.1 + 56.0);
-/// Middle of the second set's block, on the ribbon under a 562 px stage.
-const RIBBON_S2: (f32, f32) = (700.0, 44.0 + 562.0 + 33.0);
+/// Middle of the second set's block, on the ribbon under a 494 px stage.
+const RIBBON_S2: (f32, f32) = (700.0, 44.0 + 494.0 + 33.0);
 
 fn center(b: Bounds<Pixels>) -> Point<Pixels> {
     b.center()
@@ -163,12 +163,11 @@ fn escape_keeps_a_typed_link_for_next_time(cx: &mut TestAppContext) {
     let mut ui = open(cx, "keep", Some(project()));
     ui.with(|app, cx| app.open_popover(Popover::StartGg, cx));
     // Letters that are shortcuts everywhere else.
-    ui.keys("t i m");
+    ui.keys("? i m");
     ui.keys("escape");
     ui.with(|app, _| {
         assert_eq!(app.popover, None);
-        assert!(!app.trim_open);
-        assert_eq!(app.startgg_input.value(), "tim");
+        assert_eq!(app.startgg_input.value(), "?im");
     });
     ui.with(|app, cx| app.open_popover(Popover::StartGg, cx));
     ui.keys("enter");
@@ -209,36 +208,38 @@ fn flagged_project() -> Project {
 }
 
 #[gpui::test]
-fn edge_frames_tray_is_opt_in_and_never_jumps_on_selection(cx: &mut TestAppContext) {
-    let mut ui = open(cx, "trim", Some(flagged_project()));
+fn shortcuts_sheet_opens_with_question_mark_or_cmd_k_and_blocks_clicks(cx: &mut TestAppContext) {
+    let mut ui = open(cx, "shortcuts", Some(flagged_project()));
     ui.click(FIRST_ROW.0, FIRST_ROW.1);
-    let open_state = |ui: &mut Ui| ui.with(|app, _| app.trim_open);
-    assert!(!open_state(&mut ui));
+    assert_eq!(ui.selected(), set("s1"));
 
-    // Selecting a flagged game does not unexpectedly pop the tray open and jump the stage.
-    ui.with(|app, cx| app.select_item(game("g2"), true, cx));
-    assert!(!open_state(&mut ui));
+    // `?` toggles the shortcuts sheet open and closed.
+    ui.keys("?");
+    ui.with(|app, _| assert_eq!(app.popover, Some(Popover::Shortcuts)));
+    // Click on the backdrop closes it without leaking to the set list underneath.
+    ui.click(SECOND_ROW.0, SECOND_ROW.1);
+    ui.with(|app, _| assert_eq!(app.popover, None));
+    assert_eq!(ui.selected(), set("s1"));
 
-    // Opening via T keeps it open across selection changes until closed with T or Escape.
-    ui.keys("t");
-    assert!(open_state(&mut ui));
-    ui.with(|app, cx| app.select_item(set("s2"), true, cx));
-    assert!(open_state(&mut ui));
+    // Platform/Ctrl+K opens and closes it too.
+    let key = if cfg!(target_os = "macos") { "cmd-k" } else { "ctrl-k" };
+    ui.keys(key);
+    ui.with(|app, _| assert_eq!(app.popover, Some(Popover::Shortcuts)));
     ui.keys("escape");
-    assert!(!open_state(&mut ui));
+    ui.with(|app, _| assert_eq!(app.popover, None));
 
+    // Approving flagged items clears them directly.
     ui.with(|app, cx| app.select_item(game("g2"), true, cx));
     ui.keys("enter");
     ui.with(|app, _| assert_eq!(app.flagged_count(), 0));
 }
 
 #[gpui::test]
-fn trim_keys_adjust_cuts_without_popping_the_tray(cx: &mut TestAppContext) {
+fn trim_keys_adjust_cuts_directly(cx: &mut TestAppContext) {
     let mut ui = open(cx, "trimkeys", Some(project()));
     ui.with(|app, cx| app.select_item(game("g2"), true, cx));
     ui.keys("]");
     ui.with(|app, _| {
-        assert!(!app.trim_open);
         assert_eq!(app.model.as_ref().unwrap().project.games[1].start, 120.5);
     });
 }

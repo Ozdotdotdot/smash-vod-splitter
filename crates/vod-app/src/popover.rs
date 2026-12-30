@@ -8,9 +8,9 @@ use vod_core::model::Selection;
 
 use crate::icons::{self, icon};
 use crate::text_edit::TextInput;
-use crate::theme::{CAPTION_TITLE, CONTROL, META, ROW, Theme, Type, TypeExt};
+use crate::theme::{CAPTION_TITLE, CONTROL, META, RIBBON_NUM, ROW, Theme, Type, TypeExt, tabular};
 use crate::welcome::{BAD_LINK, link_ready};
-use crate::widgets::{Anchor, count, glass, hairline, primary_button, text_action};
+use crate::widgets::{Anchor, count, glass, hairline, icon_button, primary_button, text_action};
 use crate::{Tone, VodSplitterApp};
 
 /// Every text field in the app. At most one has the keyboard.
@@ -34,6 +34,8 @@ pub enum Popover {
     Rescan,
     /// Rarer actions for the selected set or game.
     Item,
+    /// Centred keyboard shortcuts reference (`?` or `Cmd/Ctrl+K`).
+    Shortcuts,
 }
 
 #[derive(Clone, Copy)]
@@ -41,6 +43,7 @@ enum MenuAction {
     PasteNames,
     AddGame,
     Rescan,
+    Shortcuts,
     Undo,
     Redo,
     JoinNext,
@@ -178,6 +181,13 @@ impl VodSplitterApp {
     }
 
     pub(crate) fn open_popover(&mut self, popover: Popover, cx: &mut Context<Self>) {
+        if popover == Popover::Shortcuts {
+            self.field_dragging = None;
+            self.active_field = None;
+            self.popover = Some(Popover::Shortcuts);
+            cx.notify();
+            return;
+        }
         let Some(m) = &self.model else { return };
         self.field_dragging = None;
         self.active_field = None;
@@ -202,7 +212,7 @@ impl VodSplitterApp {
                 self.names_input = TextInput::default();
                 self.active_field = Some(Field::SetNames);
             }
-            Popover::More | Popover::Rescan | Popover::Item => {}
+            Popover::More | Popover::Rescan | Popover::Item | Popover::Shortcuts => {}
         }
         self.popover = Some(popover);
         cx.notify();
@@ -276,6 +286,7 @@ impl VodSplitterApp {
         match action {
             MenuAction::PasteNames => self.open_popover(Popover::SetNames, cx),
             MenuAction::Rescan => self.open_popover(Popover::Rescan, cx),
+            MenuAction::Shortcuts => self.open_popover(Popover::Shortcuts, cx),
             MenuAction::AddGame => self.add_game_at_playhead(cx),
             MenuAction::Undo => self.undo(cx),
             MenuAction::Redo => self.redo(cx),
@@ -302,6 +313,7 @@ impl VodSplitterApp {
             row("Paste set names", "", MenuAction::PasteNames, sets),
             row("Add game", "", MenuAction::AddGame, true),
             row("Rescan VOD", "", MenuAction::Rescan, true),
+            row("Keyboard shortcuts", "?", MenuAction::Shortcuts, true),
             row("Undo", on("⌘Z", "Ctrl+Z"), MenuAction::Undo, undo),
             row("Redo", on("⇧⌘Z", "Ctrl+Shift+Z"), MenuAction::Redo, redo),
         ]
@@ -342,16 +354,44 @@ impl VodSplitterApp {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let popover = self.popover?;
+        if popover == Popover::Shortcuts {
+            let sheet = glass(t, self.render_shortcuts(t, cx))
+                .id("popover")
+                .occlude()
+                .w(px(540.0))
+                .on_any_mouse_down(|_, _, cx| cx.stop_propagation());
+            return Some(
+                div()
+                    .id("popover-backdrop")
+                    .absolute()
+                    .inset_0()
+                    .bg(t.scrim)
+                    .occlude()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.close_popover(cx);
+                        }),
+                    )
+                    .child(sheet)
+                    .into_any_element(),
+            );
+        }
         let (anchor, width, content): (&Anchor, f32, gpui::Div) = match popover {
             Popover::StartGg => (&self.startgg_anchor, 400.0, self.render_startgg(t, cx)),
             Popover::SetNames => (&self.more_anchor, 400.0, self.render_set_names(t, cx)),
             Popover::Rescan => (&self.more_anchor, 320.0, self.render_rescan(t, cx)),
             Popover::More => {
-                (&self.more_anchor, 200.0, self.render_menu(t, self.more_menu(), cx))
+                (&self.more_anchor, 220.0, self.render_menu(t, self.more_menu(), cx))
             }
             Popover::Item => {
                 (&self.item_anchor, 200.0, self.render_menu(t, self.item_menu(), cx))
             }
+            Popover::Shortcuts => unreachable!(),
         };
         let at = anchor.get();
         let right = (view.width - at.right()).max(px(8.0));
@@ -550,6 +590,134 @@ impl VodSplitterApp {
                             .on_click(cx.listener(|this, _, _, cx| this.rescan(cx))),
                     ),
             )
+    }
+
+    fn render_shortcuts(&self, t: &Theme, cx: &mut Context<Self>) -> gpui::Div {
+        let mac = cfg!(target_os = "macos");
+        let on = |m: &'static str, o: &'static str| if mac { m } else { o };
+
+        let keycap = |label: &'static str| {
+            div()
+                .h(px(22.0))
+                .min_w(px(24.0))
+                .px(px(6.0))
+                .rounded(px(4.0))
+                .border_1()
+                .border_color(t.hairline)
+                .bg(t.row_hover)
+                .flex()
+                .items_center()
+                .justify_center()
+                .typ(RIBBON_NUM)
+                .font_features(tabular())
+                .text_color(t.ink)
+                .child(label)
+        };
+
+        let row = |label: &'static str, keys: &[&'static str]| {
+            div()
+                .w_full()
+                .h(px(30.0))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .child(div().typ(CONTROL).text_color(t.ink).child(label))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .children(keys.iter().copied().map(keycap)),
+                )
+        };
+
+        let group = |title: &'static str, items: Vec<(&'static str, Vec<&'static str>)>| {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .typ(META)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(t.ink_2)
+                        .mb(px(2.0))
+                        .child(title),
+                )
+                .children(items.into_iter().map(|(l, k)| row(l, &k)))
+        };
+
+        let left = div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap(px(18.0))
+            .child(group(
+                "Playback",
+                vec![
+                    ("Play / pause", vec!["Space"]),
+                    ("Skip 5 s", vec!["←", "→"]),
+                    ("Skip 15 s", vec!["⇧←", "⇧→"]),
+                    ("Step 1 frame", vec![",", "."]),
+                    ("Mute", vec!["M"]),
+                ],
+            ))
+            .child(group(
+                "Review",
+                vec![
+                    ("Approve & next", vec!["↩"]),
+                    ("Next to check", vec!["N"]),
+                ],
+            ));
+
+        let right = div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap(px(18.0))
+            .child(group(
+                "Trimming",
+                vec![
+                    ("Set start here", vec!["I"]),
+                    ("Set end here", vec!["O"]),
+                    ("Nudge start ±0.5 s", vec!["[", "]"]),
+                    ("Nudge start ±5 s", vec!["⇧[", "⇧]"]),
+                    ("Preview start / end", vec!["Q", "W"]),
+                ],
+            ))
+            .child(group(
+                "App",
+                vec![
+                    ("Open VOD", vec![on("⌘O", "Ctrl+O")]),
+                    ("Undo / Redo", vec![on("⌘Z", "Ctrl+Z"), on("⇧⌘Z", "Ctrl+Y")]),
+                    ("Shortcuts", vec!["?", on("⌘K", "Ctrl+K")]),
+                ],
+            ));
+
+        div()
+            .p(px(22.0))
+            .flex()
+            .flex_col()
+            .gap(px(16.0))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(div().typ(CAPTION_TITLE).child("Keyboard shortcuts"))
+                    .child(
+                        icon_button(t, "shortcuts-close", icons::CLOSE)
+                            .mr(px(-6.0))
+                            .on_click(cx.listener(|this, _, _, cx| this.close_popover(cx))),
+                    ),
+            )
+            .child(hairline(t))
+            .child(div().w_full().flex().gap(px(28.0)).child(left).child(right))
     }
 
     /// The caption title as a field. Pressing anywhere else keeps the new name.

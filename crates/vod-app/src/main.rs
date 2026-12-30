@@ -195,8 +195,7 @@ struct VodSplitterApp {
     /// The project being rescanned, to go back to when the scan is cancelled or fails.
     rescan_from: Option<(EditorModel, Option<Selection>)>,
 
-    // Opt-in Edge frames thumbnail tray below the caption
-    trim_open: bool,
+    // Edge frames strip below the caption (always on)
     edge_spacing_s: f64,
     edge_gen: u64,
     edge_cancel: Arc<AtomicBool>,
@@ -306,7 +305,6 @@ impl VodSplitterApp {
             scan_shared: None,
             scan_progress: None,
             rescan_from: None,
-            trim_open: false,
             edge_spacing_s: 1.0,
             edge_gen: 0,
             edge_cancel: Arc::new(AtomicBool::new(false)),
@@ -971,7 +969,6 @@ impl VodSplitterApp {
         self.edge_gen += 1;
         self.edge_times.clear();
         self.edge_loading = false;
-        self.trim_open = false;
         self.drag = TimelineDrag::None;
         self.drag_cut = None;
         self.drag_was_playing = false;
@@ -1024,8 +1021,6 @@ impl VodSplitterApp {
         self.last_frame_gen = 0;
         self.sidebar_scroll.set_offset(point(px(0.0), px(0.0)));
         self.select_item(first_sel, true, cx);
-        // Nobody picked this one, so it does not open the drawer.
-        self.close_trim(cx);
     }
 
     fn stop_scan(&mut self) {
@@ -1100,36 +1095,14 @@ impl VodSplitterApp {
         cx.notify();
     }
 
-    fn toggle_trim(&mut self, cx: &mut Context<Self>) {
-        if self.trim_open {
-            self.close_trim(cx);
-        } else {
-            self.open_trim(cx);
-        }
-    }
-
-    fn open_trim(&mut self, cx: &mut Context<Self>) {
-        if self.selected.is_some() && !self.trim_open {
-            self.trim_open = true;
-            self.refresh_edge_frames();
-            cx.notify();
-        }
-    }
-
-    fn close_trim(&mut self, cx: &mut Context<Self>) {
-        self.trim_open = false;
-        self.refresh_edge_frames();
-        cx.notify();
-    }
-
-    /// Decodes the frames around both cuts, which only the open drawer shows.
+    /// Decodes the frames around both cuts for the always-visible edge frames strip.
     fn refresh_edge_frames(&mut self) {
         self.edge_cancel.store(true, Ordering::SeqCst);
         let range = self.selected_range();
         if let Some((start, _)) = range {
             self.selected_at = start;
         }
-        let Some((start, end)) = range.filter(|_| self.trim_open) else {
+        let Some((start, end)) = range else {
             self.edge_gen += 1;
             self.edge_times.clear();
             self.edge_loading = false;
@@ -1196,7 +1169,7 @@ impl VodSplitterApp {
             // The model may have stopped the cut short of `new_t`.
             let new_range = self.selected_range();
             if let (Some((s, e)), Some(p)) = (new_range, &self.player) {
-                p.seek(match edge {
+                p.seek_keep_playing(match edge {
                     Edge::Start => s,
                     Edge::End => e,
                 });
@@ -1583,6 +1556,12 @@ impl VodSplitterApp {
         }
     }
 
+    fn seek_keep_playing(&self, at: f64) {
+        if let Some(p) = &self.player {
+            p.seek_keep_playing(at);
+        }
+    }
+
     /// `selected_range`, with a handle that is being dragged where the pointer has it.
     fn shown_range(&self) -> Option<(f64, f64)> {
         let (s, e) = self.selected_range()?;
@@ -1706,6 +1685,7 @@ impl VodSplitterApp {
     }
 
     /// Ends the drag. A moved handle becomes one trim, or goes back when `keep` is false.
+    /// Playback resumes if it was running when the drag began.
     fn release_timeline(&mut self, keep: bool, cx: &mut Context<Self>) {
         let drag = std::mem::replace(&mut self.drag, TimelineDrag::None);
         let was_playing = std::mem::take(&mut self.drag_was_playing);
@@ -1714,6 +1694,11 @@ impl VodSplitterApp {
                 self.trim_selected(edge, at, cx);
             } else if let Some((s, e)) = self.selected_range() {
                 self.seek(if edge == Edge::Start { s } else { e });
+            }
+            if was_playing {
+                if let Some(p) = &self.player {
+                    p.play();
+                }
             }
         } else if keep
             && was_playing
@@ -1760,12 +1745,33 @@ impl VodSplitterApp {
             self.on_field_key(field, ev, cx);
             return;
         }
+        let primary_mod = if cfg!(target_os = "macos") {
+            ks.modifiers.platform && !ks.modifiers.control && !ks.modifiers.alt
+        } else {
+            ks.modifiers.control && !ks.modifiers.platform && !ks.modifiers.alt
+        };
+        let is_shortcuts_key = !ev.is_held
+            && ((primary_mod && ks.key == "k")
+                || (!ks.modifiers.platform
+                    && !ks.modifiers.control
+                    && !ks.modifiers.alt
+                    && (ks.key == "?" || (ks.key == "/" && shift))));
         if let Some(pop) = self.popover {
-            if ks.key == "escape" {
+            if ks.key == "escape" || (pop == Popover::Shortcuts && is_shortcuts_key) {
                 self.close_popover(cx);
             } else if pop == Popover::Rescan && ks.key == "enter" && !ev.is_held {
                 self.rescan(cx);
             }
+            return;
+        }
+        if self.export_open {
+            if ks.key == "escape" {
+                self.close_export_sheet(cx);
+            }
+            return;
+        }
+        if is_shortcuts_key {
+            self.open_popover(Popover::Shortcuts, cx);
             return;
         }
         if self.on_welcome() {
@@ -1778,14 +1784,8 @@ impl VodSplitterApp {
             return;
         }
         // A held key repeats. These act once per press.
-        let once = ["enter", "space", "n", "m", "t", "q", "w"];
+        let once = ["enter", "space", "n", "m", "q", "w"];
         if ev.is_held && once.contains(&ks.key.as_str()) {
-            return;
-        }
-        if self.export_open {
-            if ks.key == "escape" {
-                self.close_export_sheet(cx);
-            }
             return;
         }
         if self.model.is_none() {
@@ -1797,9 +1797,6 @@ impl VodSplitterApp {
             "right" => self.seek_by(if shift { 15.0 } else { 5.0 }),
             "," => self.seek_frames(-1.0),
             "." => self.seek_frames(1.0),
-            "t" if self.trim_open => self.close_trim(cx),
-            "t" => self.open_trim(cx),
-            "escape" => self.close_trim(cx),
             "i" => self.cut_at_playhead(Edge::Start, cx),
             "o" => self.cut_at_playhead(Edge::End, cx),
             // Shift+[ arrives as `{` on some layouts and platforms.

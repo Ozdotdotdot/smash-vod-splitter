@@ -30,8 +30,8 @@ const TOP_BAR_H: f32 = 44.0;
 const TRANSPORT_H: f32 = 44.0;
 const CAPTION_H: f32 = 60.0;
 const FRAMES_TRAY_H: f32 = 120.0;
-/// Top bar, ribbon, zoomed trim bar, transport and caption: what the stage leaves room for.
-const FIXED_H: f32 = TOP_BAR_H + 52.0 + ZOOM_H + TRANSPORT_H + CAPTION_H;
+/// Top bar, ribbon, zoomed trim bar, transport, caption and edge frames: fixed chrome height.
+const FIXED_H: f32 = TOP_BAR_H + 52.0 + ZOOM_H + TRANSPORT_H + CAPTION_H + FRAMES_TRAY_H;
 
 /// Frame-step sizes cycled by the compact `±1s` pill in the Edge frames tray.
 const EDGE_STEP_OPTIONS: [f64; 5] = [0.0, 0.5, 1.0, 2.0, 10.0];
@@ -62,13 +62,13 @@ fn next_rate(rate: f64) -> f64 {
 }
 
 /// Stage height: the video at full column width, or what is left of the window if that is less.
-fn stage_height(col_w: f32, win_h: f32, media: &Media, frames_open: bool) -> f32 {
+fn stage_height(col_w: f32, win_h: f32, media: &Media) -> f32 {
     let ratio = if media.width > 0 && media.height > 0 {
         media.height as f32 / media.width as f32
     } else {
         9.0 / 16.0
     };
-    let room = win_h - FIXED_H - if frames_open { FRAMES_TRAY_H } else { 0.0 };
+    let room = win_h - FIXED_H;
     (col_w * ratio).min(room).max(200.0).floor()
 }
 
@@ -218,8 +218,6 @@ impl VodSplitterApp {
             let id = m.add_game(at, at + 120.0);
             self.save_now();
             self.select_item(Some(Selection::Game(id)), false, cx);
-            // A new game has made-up cuts, so they are what comes next.
-            self.open_trim(cx);
         }
     }
 
@@ -329,7 +327,6 @@ impl VodSplitterApp {
             f32::from(view.width) - PANE_W,
             f32::from(view.height),
             &model.project.media,
-            self.trim_open,
         );
 
         div()
@@ -356,9 +353,7 @@ impl VodSplitterApp {
                             .children(self.render_zoomed_bar(t, playhead, cx))
                             .child(self.render_transport(t, playhead, cx))
                             .children(self.render_caption(t, cx))
-                            .when(self.trim_open, |d| {
-                                d.children(self.render_edge_frames_tray(t, cx))
-                            }),
+                            .children(self.render_edge_frames_tray(t, cx)),
                     )
                     .child(self.render_set_list(t, cx)),
             )
@@ -706,41 +701,11 @@ impl VodSplitterApp {
             text_action(t, "rename", "Rename")
                 .on_click(cx.listener(|this, _, _, cx| this.start_rename(cx)))
         };
-        let open = self.trim_open;
-        let frames_toggle = div()
-            .id("edge-frames-toggle")
-            .h(px(26.0))
-            .px(px(9.0))
-            .rounded(px(6.0))
-            .border_1()
-            .border_color(if open { t.hairline_strong } else { t.hairline })
-            .bg(if open { t.row_selected } else { t.row_hover })
-            .flex()
-            .items_center()
-            .gap(px(5.0))
-            .typ(CONTROL)
-            .text_color(t.ink)
-            .cursor_pointer()
-            .hover(move |s| s.bg(t.row_selected).border_color(t.hairline_strong))
-            .on_click(cx.listener(|this, _, _, cx| this.toggle_trim(cx)))
-            .child("Edge frames")
-            .child(
-                icons::icon(
-                    if open {
-                        icons::CHEVRON_UP
-                    } else {
-                        icons::CHEVRON_DOWN
-                    },
-                    t.ink_2,
-                )
-                .size(px(12.0)),
-            );
-
         div()
             .flex_shrink_0()
             .flex()
             .items_center()
-            .gap(px(16.0))
+            .gap(px(18.0))
             .when(!c.reasons.is_empty(), |d| {
                 d.child(
                     colored_action("looks-right", "Looks right ↩", t.ok, t.ink)
@@ -759,7 +724,6 @@ impl VodSplitterApp {
                     ),
                 )
             })
-            .child(frames_toggle)
             .child(second)
             .child(
                 text_action(t, "skip", skip)
@@ -1043,7 +1007,7 @@ impl VodSplitterApp {
                 d.cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if is_cut {
-                            this.seek(at);
+                            this.seek_keep_playing(at);
                         } else {
                             this.trim_selected(edge, at, cx);
                         }
@@ -1114,10 +1078,10 @@ mod tests {
             height: 720,
             ..Default::default()
         };
-        assert_eq!(stage_height(1000.0, 860.0, &hd, false), 562.0);
-        assert_eq!(stage_height(1000.0, 860.0, &hd, true), 494.0);
-        assert_eq!(stage_height(1000.0, 300.0, &hd, true), 200.0);
-        assert_eq!(stage_height(1000.0, 860.0, &Media::default(), false), 562.0);
+        assert_eq!(stage_height(1000.0, 1000.0, &hd), 562.0);
+        assert_eq!(stage_height(1000.0, 860.0, &hd), 494.0);
+        assert_eq!(stage_height(1000.0, 300.0, &hd), 200.0);
+        assert_eq!(stage_height(1000.0, 1000.0, &Media::default()), 562.0);
     }
 
     #[test]
