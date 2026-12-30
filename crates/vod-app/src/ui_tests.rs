@@ -209,37 +209,36 @@ fn flagged_project() -> Project {
 }
 
 #[gpui::test]
-fn the_trim_drawer_opens_for_flagged_items_and_shuts_after(cx: &mut TestAppContext) {
+fn edge_frames_tray_is_opt_in_and_never_jumps_on_selection(cx: &mut TestAppContext) {
     let mut ui = open(cx, "trim", Some(flagged_project()));
     ui.click(FIRST_ROW.0, FIRST_ROW.1);
-    let trim = |ui: &mut Ui| ui.with(|app, _| (app.trim_open, app.trim_auto_opened));
-    assert_eq!(trim(&mut ui), (false, false));
+    let open_state = |ui: &mut Ui| ui.with(|app, _| app.trim_open);
+    assert!(!open_state(&mut ui));
 
+    // Selecting a flagged game does not unexpectedly pop the tray open and jump the stage.
     ui.with(|app, cx| app.select_item(game("g2"), true, cx));
-    assert_eq!(trim(&mut ui), (true, true));
-    ui.with(|app, cx| app.select_item(set("s2"), true, cx));
-    assert_eq!(trim(&mut ui), (false, false), "leaving it closes the drawer");
+    assert!(!open_state(&mut ui));
 
+    // Opening via T keeps it open across selection changes until closed with T or Escape.
     ui.keys("t");
-    ui.with(|app, cx| app.select_item(game("g2"), true, cx));
-    ui.with(|app, cx| app.select_item(set("s1"), true, cx));
-    assert_eq!(trim(&mut ui), (true, false), "one the user opened stays");
+    assert!(open_state(&mut ui));
+    ui.with(|app, cx| app.select_item(set("s2"), true, cx));
+    assert!(open_state(&mut ui));
     ui.keys("escape");
-    assert_eq!(trim(&mut ui), (false, false));
+    assert!(!open_state(&mut ui));
 
     ui.with(|app, cx| app.select_item(game("g2"), true, cx));
     ui.keys("enter");
-    assert_eq!(trim(&mut ui), (false, false), "approving the last one is done with it");
     ui.with(|app, _| assert_eq!(app.flagged_count(), 0));
 }
 
 #[gpui::test]
-fn trim_keys_open_the_drawer(cx: &mut TestAppContext) {
+fn trim_keys_adjust_cuts_without_popping_the_tray(cx: &mut TestAppContext) {
     let mut ui = open(cx, "trimkeys", Some(project()));
     ui.with(|app, cx| app.select_item(game("g2"), true, cx));
     ui.keys("]");
     ui.with(|app, _| {
-        assert!(app.trim_open && !app.trim_auto_opened);
+        assert!(!app.trim_open);
         assert_eq!(app.model.as_ref().unwrap().project.games[1].start, 120.5);
     });
 }

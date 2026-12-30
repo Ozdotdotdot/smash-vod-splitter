@@ -18,6 +18,8 @@ pub const SUN: &str = icon!(
 pub const MOON: &str = icon!(r#"<path d="M20.2 14.5A8.2 8.2 0 0 1 9.5 3.8a8.5 8.5 0 1 0 10.7 10.7Z"/>"#);
 pub const CHEVRON_LEFT: &str = icon!(r#"<path d="m15 18-6-6 6-6"/>"#);
 pub const CHEVRON_RIGHT: &str = icon!(r#"<path d="m9 18 6-6-6-6"/>"#);
+pub const CHEVRON_DOWN: &str = icon!(r#"<path d="m6 9 6 6 6-6"/>"#);
+pub const CHEVRON_UP: &str = icon!(r#"<path d="m18 15-6-6-6 6"/>"#);
 pub const ELLIPSIS: &str = icon!(
     r#"<circle cx="5.5" cy="12" r="1.35" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.35" fill="currentColor" stroke="none"/><circle cx="18.5" cy="12" r="1.35" fill="currentColor" stroke="none"/>"#
 );

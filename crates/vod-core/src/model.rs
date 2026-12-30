@@ -151,8 +151,8 @@ impl EditorModel {
                 .map(|g| g.end)
                 .reduce(f64::max)
                 .unwrap_or(dur);
-            s.start = s.start.min(min_start).clamp(0.0, min_start);
-            s.end = s.end.max(max_end).clamp(max_end, dur);
+            s.start = min_start;
+            s.end = max_end;
             kept_sets.push(s);
         }
         kept_sets.sort_by(|a, b| a.start.total_cmp(&b.start).then(a.id.cmp(&b.id)));
@@ -160,37 +160,33 @@ impl EditorModel {
         self.project.updated_unix = now_unix();
     }
 
-    /// Where `sel`'s `edge` lands when moved to `t`: inside the VOD, at least one second away from
-    /// a game's other edge, and never inside a set's games.
+    /// The first (for `Start`) or last (for `End`) game belonging to `set_id`.
+    fn set_outer_game(&self, set_id: &str, edge: Edge) -> Option<&Game> {
+        let members = self
+            .project
+            .games
+            .iter()
+            .filter(|g| g.set_id.as_deref() == Some(set_id));
+        match edge {
+            Edge::Start => members.min_by(|a, b| a.start.total_cmp(&b.start)),
+            Edge::End => members.max_by(|a, b| a.end.total_cmp(&b.end)),
+        }
+    }
+
+    /// Where `sel`'s `edge` lands when moved to `t`: inside the VOD and at least one second away
+    /// from the opposite edge. A set's outer edges stay synced with its first and last games.
     pub fn clamp_trim(&self, sel: &Selection, edge: Edge, t: f64) -> Option<f64> {
         let dur = self.project.media.duration;
-        let (lo, hi) = match sel {
-            Selection::Game(id) => {
-                let g = self.project.games.iter().find(|g| &g.id == id)?;
-                match edge {
-                    Edge::Start => (0.0, (g.end - MIN_GAME_DURATION).max(0.0)),
-                    Edge::End => ((g.start + MIN_GAME_DURATION).min(dur), dur),
-                }
-            }
+        let g = match sel {
+            Selection::Game(id) => self.project.games.iter().find(|g| &g.id == id)?,
             Selection::Set(id) => {
                 self.project.sets.iter().find(|s| &s.id == id)?;
-                let members = || {
-                    self.project
-                        .games
-                        .iter()
-                        .filter(|g| g.set_id.as_deref() == Some(id.as_str()))
-                };
-                match edge {
-                    Edge::Start => {
-                        let first = members().map(|g| g.start).reduce(f64::min);
-                        (0.0, first.unwrap_or(0.0))
-                    }
-                    Edge::End => {
-                        let last = members().map(|g| g.end).reduce(f64::max);
-                        (last.unwrap_or(dur).min(dur), dur)
-                    }
-                }
+                self.set_outer_game(id, edge)?
             }
+        };
+        let (lo, hi) = match edge {
+            Edge::Start => (0.0, (g.end - MIN_GAME_DURATION).max(0.0)),
+            Edge::End => ((g.start + MIN_GAME_DURATION).min(dur), dur),
         };
         Some(t.max(lo).min(hi))
     }
@@ -229,31 +225,16 @@ impl EditorModel {
         true
     }
 
+    /// Trims a set's outer edge by trimming its first or last game in sync.
     /// `false`, without an undo step, when the cut would stay where it is.
     pub fn trim_set(&mut self, set_id: &str, edge: Edge, new_t: f64) -> bool {
-        let Some(idx) = self.project.sets.iter().position(|s| s.id == set_id) else {
-            return false;
-        };
-        let sel = Selection::Set(set_id.to_string());
-        let Some(at) = self.clamp_trim(&sel, edge, new_t) else {
-            return false;
-        };
-        let s = &self.project.sets[idx];
-        let old = match edge {
-            Edge::Start => s.start,
-            Edge::End => s.end,
-        };
-        if (at - old).abs() < SAME_TIME {
+        if !self.project.sets.iter().any(|s| s.id == set_id) {
             return false;
         }
-        self.push_undo();
-        let s = &mut self.project.sets[idx];
-        match edge {
-            Edge::Start => s.start = at,
-            Edge::End => s.end = at,
-        }
-        self.normalize();
-        true
+        let Some(outer_id) = self.set_outer_game(set_id, edge).map(|g| g.id.clone()) else {
+            return false;
+        };
+        self.trim_game(&outer_id, edge, new_t)
     }
 
     pub fn split_game(&mut self, game_id: &str, at: f64) -> Option<String> {
@@ -701,12 +682,17 @@ mod tests {
             }
         }
         for s in &m.project.sets {
-            assert!(
-                m.project
-                    .games
-                    .iter()
-                    .any(|g| g.set_id.as_deref() == Some(s.id.as_str()))
-            );
+            let members: Vec<&Game> = m
+                .project
+                .games
+                .iter()
+                .filter(|g| g.set_id.as_deref() == Some(s.id.as_str()))
+                .collect();
+            assert!(!members.is_empty());
+            let min_start = members.iter().map(|g| g.start).reduce(f64::min).unwrap();
+            let max_end = members.iter().map(|g| g.end).reduce(f64::max).unwrap();
+            assert!((s.start - min_start).abs() < 1e-6);
+            assert!((s.end - max_end).abs() < 1e-6);
         }
     }
 
@@ -757,21 +743,35 @@ mod tests {
     }
 
     #[test]
-    fn set_trims_stop_at_their_games() {
+    fn set_and_outer_game_trims_stay_synced() {
         let mut m = sample_model();
+        // normalize syncs s1 (initially 10..500) to its outer games (15..475).
+        assert_eq!((m.project.sets[0].start, m.project.sets[0].end), (15.0, 475.0));
+
         let s1 = Selection::Set("s1".into());
-        assert_eq!(m.clamp_trim(&s1, Edge::Start, 60.0), Some(15.0));
-        assert_eq!(m.clamp_trim(&s1, Edge::End, 60.0), Some(475.0));
+        assert_eq!(m.clamp_trim(&s1, Edge::Start, 60.0), Some(60.0));
+        assert_eq!(m.clamp_trim(&s1, Edge::Start, 500.0), Some(114.0));
+        assert_eq!(m.clamp_trim(&s1, Edge::End, 450.0), Some(450.0));
+        assert_eq!(m.clamp_trim(&s1, Edge::End, 60.0), Some(376.0));
         assert_eq!(m.clamp_trim(&s1, Edge::End, 9e9), Some(1200.0));
         assert_eq!(m.clamp_trim(&Selection::Set("x".into()), Edge::End, 1.0), None);
 
-        assert!(m.trim_set("s1", Edge::Start, 60.0));
-        assert_eq!(m.project.sets[0].start, 15.0);
-        assert!(!m.trim_set("s1", Edge::Start, 60.0));
-        assert!(!m.trim_set("s1", Edge::End, 500.0));
+        // Trimming the set inward pulls Game 1's start with it in one undo step.
+        assert!(m.trim_set("s1", Edge::Start, 35.0));
+        assert_eq!(m.project.sets[0].start, 35.0);
+        assert_eq!(m.project.games[0].start, 35.0);
+        assert!(!m.trim_set("s1", Edge::Start, 35.0));
         assert!(m.undo());
         assert!(!m.can_undo());
-        assert_eq!(m.project.sets[0].start, 10.0);
+        assert_eq!(m.project.sets[0].start, 15.0);
+        assert_eq!(m.project.games[0].start, 15.0);
+
+        // Trimming Game 1 inward pulls Set 1's start with it so Set exports match.
+        assert!(m.trim_game("g1", Edge::Start, 40.0));
+        assert_eq!(m.project.sets[0].start, 40.0);
+        assert!(m.trim_game("g4", Edge::End, 440.0));
+        assert_eq!(m.project.sets[0].end, 440.0);
+        assert_invariants(&m);
     }
 
     #[test]
@@ -878,7 +878,7 @@ mod tests {
         };
 
         for _ in 0..2000 {
-            let op = next_u64() % 9;
+            let op = next_u64() % 10;
             match op {
                 0 => {
                     if !m.project.games.is_empty() {
@@ -891,6 +891,19 @@ mod tests {
                         };
                         let t = (next_u64() % 1300) as f64 - 50.0;
                         m.trim_game(&id, edge, t);
+                    }
+                }
+                9 => {
+                    if !m.project.sets.is_empty() {
+                        let idx = (next_u64() as usize) % m.project.sets.len();
+                        let id = m.project.sets[idx].id.clone();
+                        let edge = if next_u64() % 2 == 0 {
+                            Edge::Start
+                        } else {
+                            Edge::End
+                        };
+                        let t = (next_u64() % 1300) as f64 - 50.0;
+                        m.trim_set(&id, edge, t);
                     }
                 }
                 1 => {

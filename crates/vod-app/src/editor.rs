@@ -16,12 +16,12 @@ use crate::theme::{
     CAPTION_TITLE, CONTROL, META, RIBBON_NUM, ROW, Theme, TypeExt, on_media, tabular,
 };
 use crate::timeline::{
-    CutDelta, GHOST_DURATION, Ribbon, TimelineDrag, ZoomStrip, render_ribbon,
+    CutDelta, GHOST_DURATION, Ribbon, TimelineDrag, ZOOM_H, ZoomStrip, render_ribbon,
     render_zoomed_timeline,
 };
 use crate::widgets::{
     anchor_probe, colored_action, count, dot, figures, format_tenths, icon_button, matchup,
-    primary_button, pulsing_dot, text_action, text_tab,
+    primary_button, pulsing_dot, text_action,
 };
 use crate::{Tone, VodSplitterApp, file_name};
 
@@ -29,9 +29,29 @@ pub const PANE_W: f32 = 380.0;
 const TOP_BAR_H: f32 = 44.0;
 const TRANSPORT_H: f32 = 44.0;
 const CAPTION_H: f32 = 60.0;
-const DRAWER_H: f32 = 176.0;
-/// Top bar, ribbon, transport and caption: what the stage leaves room for.
-const FIXED_H: f32 = TOP_BAR_H + 52.0 + TRANSPORT_H + CAPTION_H;
+const FRAMES_TRAY_H: f32 = 120.0;
+/// Top bar, ribbon, zoomed trim bar, transport and caption: what the stage leaves room for.
+const FIXED_H: f32 = TOP_BAR_H + 52.0 + ZOOM_H + TRANSPORT_H + CAPTION_H;
+
+/// Frame-step sizes cycled by the compact `±1s` pill in the Edge frames tray.
+const EDGE_STEP_OPTIONS: [f64; 5] = [0.0, 0.5, 1.0, 2.0, 10.0];
+
+fn next_edge_spacing(cur: f64) -> f64 {
+    let at = EDGE_STEP_OPTIONS
+        .iter()
+        .position(|v| (v - cur).abs() < 0.01);
+    EDGE_STEP_OPTIONS[at.map_or(2, |i| (i + 1) % EDGE_STEP_OPTIONS.len())]
+}
+
+fn edge_step_pill_label(spacing: f64) -> String {
+    if spacing <= 0.0 {
+        "±1f".into()
+    } else if (spacing.fract()).abs() < 0.01 {
+        format!("±{spacing:.0}s")
+    } else {
+        format!("±{spacing:.1}s")
+    }
+}
 
 /// Speeds the transport cycles through.
 const RATES: [f64; 4] = [1.0, 1.5, 2.0, 0.5];
@@ -42,13 +62,13 @@ fn next_rate(rate: f64) -> f64 {
 }
 
 /// Stage height: the video at full column width, or what is left of the window if that is less.
-fn stage_height(col_w: f32, win_h: f32, media: &Media, trim_open: bool) -> f32 {
+fn stage_height(col_w: f32, win_h: f32, media: &Media, frames_open: bool) -> f32 {
     let ratio = if media.width > 0 && media.height > 0 {
         media.height as f32 / media.width as f32
     } else {
         9.0 / 16.0
     };
-    let room = win_h - FIXED_H - if trim_open { DRAWER_H } else { 0.0 };
+    let room = win_h - FIXED_H - if frames_open { FRAMES_TRAY_H } else { 0.0 };
     (col_w * ratio).min(room).max(200.0).floor()
 }
 
@@ -333,10 +353,11 @@ impl VodSplitterApp {
                             .flex_col()
                             .child(self.render_stage(t, stage_h, cx))
                             .child(ribbon)
+                            .children(self.render_zoomed_bar(t, playhead, cx))
                             .child(self.render_transport(t, playhead, cx))
                             .children(self.render_caption(t, cx))
                             .when(self.trim_open, |d| {
-                                d.children(self.render_trim_drawer(t, playhead, cx))
+                                d.children(self.render_edge_frames_tray(t, cx))
                             }),
                     )
                     .child(self.render_set_list(t, cx)),
@@ -630,11 +651,7 @@ impl VodSplitterApp {
             context.push_str(" · Skipped");
         }
         let reason = (!c.reasons.is_empty()).then(|| c.reasons.join(" · "));
-        let actions = if self.trim_open {
-            self.render_trim_actions(t, &c, cx)
-        } else {
-            self.render_item_actions(t, &c, cx)
-        };
+        let actions = self.render_item_actions(t, &c, cx);
 
         Some(
             div()
@@ -689,11 +706,41 @@ impl VodSplitterApp {
             text_action(t, "rename", "Rename")
                 .on_click(cx.listener(|this, _, _, cx| this.start_rename(cx)))
         };
+        let open = self.trim_open;
+        let frames_toggle = div()
+            .id("edge-frames-toggle")
+            .h(px(26.0))
+            .px(px(9.0))
+            .rounded(px(6.0))
+            .border_1()
+            .border_color(if open { t.hairline_strong } else { t.hairline })
+            .bg(if open { t.row_selected } else { t.row_hover })
+            .flex()
+            .items_center()
+            .gap(px(5.0))
+            .typ(CONTROL)
+            .text_color(t.ink)
+            .cursor_pointer()
+            .hover(move |s| s.bg(t.row_selected).border_color(t.hairline_strong))
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_trim(cx)))
+            .child("Edge frames")
+            .child(
+                icons::icon(
+                    if open {
+                        icons::CHEVRON_UP
+                    } else {
+                        icons::CHEVRON_DOWN
+                    },
+                    t.ink_2,
+                )
+                .size(px(12.0)),
+            );
+
         div()
             .flex_shrink_0()
             .flex()
             .items_center()
-            .gap(px(18.0))
+            .gap(px(16.0))
             .when(!c.reasons.is_empty(), |d| {
                 d.child(
                     colored_action("looks-right", "Looks right ↩", t.ok, t.ink)
@@ -712,10 +759,7 @@ impl VodSplitterApp {
                     ),
                 )
             })
-            .child(
-                text_action(t, "trim", "Trim")
-                    .on_click(cx.listener(|this, _, _, cx| this.open_trim(cx))),
-            )
+            .child(frames_toggle)
             .child(second)
             .child(
                 text_action(t, "skip", skip)
@@ -734,55 +778,8 @@ impl VodSplitterApp {
             .into_any_element()
     }
 
-    /// Frame step and Done, in place of the item actions while the drawer is open.
-    fn render_trim_actions(&self, t: &Theme, c: &Caption, cx: &mut Context<Self>) -> AnyElement {
-        let spacing = self.edge_spacing_s;
-        let steps = [("1f", 0.0), ("0.5s", 0.5), ("2s", 2.0), ("10s", 10.0)].map(|(label, val)| {
-            let active = (spacing - val).abs() < 0.01;
-            text_tab(t, format!("step-{label}"), label, 28.0, active, None).on_click(cx.listener(
-                move |this, _, _, cx| {
-                    this.edge_spacing_s = val;
-                    this.refresh_edge_frames();
-                    cx.notify();
-                },
-            ))
-        });
-        let flagged = self.selection_needs_check();
-        div()
-            .flex_shrink_0()
-            .flex()
-            .items_center()
-            .gap(px(16.0))
-            .when(flagged, |d| {
-                d.child(
-                    colored_action("looks-right", "Looks right ↩", t.ok, t.ink)
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .mr(px(8.0))
-                        .on_click(cx.listener(|this, _, _, cx| this.approve_and_next(cx))),
-                )
-            })
-            .when(c.split, |d| {
-                d.child(
-                    colored_action("start-set", "Start new set", t.warn_text, t.ink)
-                        .mr(px(8.0))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            if let Some(id) = this.recommended_split() {
-                                this.start_set_at(&id, cx);
-                            }
-                        })),
-                )
-            })
-            .children(steps)
-            .child(
-                colored_action("trim-done", "Done", t.ink, t.ink_2)
-                    .ml(px(8.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .on_click(cx.listener(|this, _, _, cx| this.close_trim(cx))),
-            )
-            .into_any_element()
-    }
-
-    fn render_trim_drawer(
+    /// Always-visible zoomed trim bar right beneath the whole-VOD ribbon.
+    fn render_zoomed_bar(
         &self,
         t: &Theme,
         playhead: f64,
@@ -866,47 +863,47 @@ impl VodSplitterApp {
         };
 
         let weak = cx.entity().downgrade();
-        let strip = render_zoomed_timeline(
-            t,
-            ZoomStrip {
-                win_start,
-                win_end,
-                cut_start: start,
-                cut_end: end,
-                playhead,
-                accent,
-                active_drag: self.drag,
-                delta,
-                inner_cuts,
-                neighbors,
-            },
-            Rc::clone(&self.zoom_bounds),
-            move |drag, x, cx| {
-                let _ = weak.update(cx, |app, cx| app.grab_timeline(drag, x, 1, cx));
-            },
-        );
+        Some(
+            render_zoomed_timeline(
+                t,
+                ZoomStrip {
+                    win_start,
+                    win_end,
+                    cut_start: start,
+                    cut_end: end,
+                    playhead,
+                    accent,
+                    active_drag: self.drag,
+                    delta,
+                    inner_cuts,
+                    neighbors,
+                },
+                Rc::clone(&self.zoom_bounds),
+                move |drag, x, cx| {
+                    let _ = weak.update(cx, |app, cx| app.grab_timeline(drag, x, 1, cx));
+                },
+            )
+            .into_any_element(),
+        )
+    }
+
+    /// Opt-in Start/End edge-frame thumbnail tray below the caption.
+    fn render_edge_frames_tray(&self, t: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (start, end) = self.shown_range()?;
         Some(
             div()
                 .w_full()
                 .flex_shrink_0()
-                .h(px(DRAWER_H))
+                .h(px(FRAMES_TRAY_H))
                 .border_t_1()
                 .border_color(t.hairline)
                 .px(px(20.0))
                 .py(px(12.0))
                 .flex()
-                .flex_col()
-                .gap(px(8.0))
-                .child(strip)
-                .child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .justify_between()
-                        .gap(px(40.0))
-                        .child(self.render_edge_group(t, Edge::Start, start, cx))
-                        .child(self.render_edge_group(t, Edge::End, end, cx)),
-                )
+                .justify_between()
+                .gap(px(40.0))
+                .child(self.render_edge_group(t, Edge::Start, start, cx))
+                .child(self.render_edge_group(t, Edge::End, end, cx))
                 .into_any_element(),
         )
     }
@@ -953,6 +950,32 @@ impl VodSplitterApp {
             .child(nudge(back, icons::CHEVRON_LEFT, -1.0).ml(px(6.0)))
             .child(nudge(forward, icons::CHEVRON_RIGHT, 1.0))
             .child(div().flex_1())
+            .when(edge == Edge::Start, |d| {
+                d.child(
+                    div()
+                        .id("edge-step-cycle")
+                        .h(px(18.0))
+                        .px(px(6.0))
+                        .mr(px(10.0))
+                        .rounded(px(4.0))
+                        .border_1()
+                        .border_color(t.hairline)
+                        .bg(t.row_hover)
+                        .flex()
+                        .items_center()
+                        .typ(RIBBON_NUM)
+                        .font_features(tabular())
+                        .text_color(t.ink)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(t.row_selected).border_color(t.hairline_strong))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.edge_spacing_s = next_edge_spacing(this.edge_spacing_s);
+                            this.refresh_edge_frames();
+                            cx.notify();
+                        }))
+                        .child(SharedString::from(edge_step_pill_label(self.edge_spacing_s))),
+                )
+            })
             .child(
                 text_action(t, format!("set-{label}"), set_label)
                     .h(px(18.0))
@@ -1092,7 +1115,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(stage_height(1000.0, 860.0, &hd, false), 562.0);
-        assert_eq!(stage_height(1000.0, 860.0, &hd, true), 484.0);
+        assert_eq!(stage_height(1000.0, 860.0, &hd, true), 494.0);
         assert_eq!(stage_height(1000.0, 300.0, &hd, true), 200.0);
         assert_eq!(stage_height(1000.0, 860.0, &Media::default(), false), 562.0);
     }

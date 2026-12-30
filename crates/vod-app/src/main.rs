@@ -195,10 +195,8 @@ struct VodSplitterApp {
     /// The project being rescanned, to go back to when the scan is cancelled or fails.
     rescan_from: Option<(EditorModel, Option<Selection>)>,
 
-    // Trim drawer: a zoomed strip, and frames a step either side of each cut
+    // Opt-in Edge frames thumbnail tray below the caption
     trim_open: bool,
-    /// Opened by selecting something flagged, so it closes again when that is left.
-    trim_auto_opened: bool,
     edge_spacing_s: f64,
     edge_gen: u64,
     edge_cancel: Arc<AtomicBool>,
@@ -309,8 +307,7 @@ impl VodSplitterApp {
             scan_progress: None,
             rescan_from: None,
             trim_open: false,
-            trim_auto_opened: false,
-            edge_spacing_s: 0.5,
+            edge_spacing_s: 1.0,
             edge_gen: 0,
             edge_cancel: Arc::new(AtomicBool::new(false)),
             edge_times: Vec::new(),
@@ -975,7 +972,6 @@ impl VodSplitterApp {
         self.edge_times.clear();
         self.edge_loading = false;
         self.trim_open = false;
-        self.trim_auto_opened = false;
         self.drag = TimelineDrag::None;
         self.drag_cut = None;
         self.drag_was_playing = false;
@@ -1085,25 +1081,12 @@ impl VodSplitterApp {
     }
 
     fn select_item(&mut self, sel: Option<Selection>, seek_to_start: bool, cx: &mut Context<Self>) {
-        self.select_item_with_trim(sel, seek_to_start, true, cx);
-    }
-
-    fn select_item_with_trim(
-        &mut self,
-        sel: Option<Selection>,
-        seek_to_start: bool,
-        auto_trim: bool,
-        cx: &mut Context<Self>,
-    ) {
         if self.selected != sel {
             self.selected = sel;
             // The old item's frames must not pass for the new one's.
             self.textures.set_edge_frames(Vec::new());
             self.zoom_view = self.target_zoom_window().map(ZoomView::snap);
             self.cut_ghost = None;
-            if auto_trim {
-                self.follow_selection_with_trim();
-            }
         }
         self.sidebar_reveal.set(true);
         if seek_to_start {
@@ -1117,22 +1100,17 @@ impl VodSplitterApp {
         cx.notify();
     }
 
-    /// A flagged game opens the trim drawer, and leaving it closes it again. Set-level flags are
-    /// about grouping rather than cuts, so they leave the drawer closed. A drawer the user opened
-    /// stays.
-    fn follow_selection_with_trim(&mut self) {
-        if !self.trim_open || self.trim_auto_opened {
-            let flagged_game = matches!(self.selected, Some(Selection::Game(_)))
-                && self.selection_needs_check();
-            self.trim_open = flagged_game;
-            self.trim_auto_opened = flagged_game;
+    fn toggle_trim(&mut self, cx: &mut Context<Self>) {
+        if self.trim_open {
+            self.close_trim(cx);
+        } else {
+            self.open_trim(cx);
         }
     }
 
     fn open_trim(&mut self, cx: &mut Context<Self>) {
         if self.selected.is_some() && !self.trim_open {
             self.trim_open = true;
-            self.trim_auto_opened = false;
             self.refresh_edge_frames();
             cx.notify();
         }
@@ -1140,7 +1118,6 @@ impl VodSplitterApp {
 
     fn close_trim(&mut self, cx: &mut Context<Self>) {
         self.trim_open = false;
-        self.trim_auto_opened = false;
         self.refresh_edge_frames();
         cx.notify();
     }
@@ -1267,7 +1244,6 @@ impl VodSplitterApp {
     }
 
     fn nudge_selected(&mut self, edge: Edge, delta: f64, cx: &mut Context<Self>) {
-        self.open_trim(cx);
         let Some((s, e)) = self.selected_range() else { return };
         let target = match edge {
             Edge::Start => s + delta,
@@ -1299,9 +1275,6 @@ impl VodSplitterApp {
         if let Some(n) = next {
             self.select_item(Some(n), true, cx);
         } else {
-            if self.trim_auto_opened {
-                self.close_trim(cx);
-            }
             self.set_status(Tone::Ok, "Nothing left to look at");
             cx.notify();
         }
@@ -1685,7 +1658,7 @@ impl VodSplitterApp {
                     .as_ref()
                     .and_then(|m| ribbon_hit(&m.project, self.selected.as_ref(), at, click_count));
                 if hit.is_some() && hit != self.selected {
-                    self.select_item_with_trim(hit, false, false, cx);
+                    self.select_item(hit, false, cx);
                 }
             }
             TimelineDrag::ZoomStart => {
@@ -1754,7 +1727,6 @@ impl VodSplitterApp {
     }
 
     fn cut_at_playhead(&mut self, edge: Edge, cx: &mut Context<Self>) {
-        self.open_trim(cx);
         if let Some(at) = self.player.as_ref().map(|p| p.current_time()) {
             self.trim_selected(edge, at, cx);
         }

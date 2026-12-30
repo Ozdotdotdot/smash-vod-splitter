@@ -102,9 +102,12 @@ impl Ribbon {
     }
 }
 
-/// What a press at `at` selects: a single click inside the active set only seeks (preserving what
-/// you are trimming); clicking another set selects it; a double-click inside the active set drills
-/// into the game under the pointer.
+/// What a press at `at` selects:
+/// - When a **Game** is selected: clicking inside the same game seeks; clicking any other game
+///   selects that game immediately (same set or another set); clicking dead time inside another
+///   set selects that set.
+/// - When a **Set** is selected: clicking inside the active set seeks (double-clicking drills into
+///   the game under the pointer); clicking another set selects it.
 pub fn ribbon_hit(
     p: &Project,
     selected: Option<&Selection>,
@@ -113,19 +116,28 @@ pub fn ribbon_hit(
 ) -> Option<Selection> {
     let game = p.games.iter().find(|g| (g.start..=g.end).contains(&at));
     let game_sel = |g: &Game| Selection::Game(g.id.clone());
+
+    if let Some(Selection::Game(cur_id)) = selected {
+        if let Some(g) = game {
+            return (&g.id != cur_id).then(|| game_sel(g));
+        }
+        let cur_set = p
+            .games
+            .iter()
+            .find(|g| &g.id == cur_id)
+            .and_then(|g| g.set_id.as_ref());
+        return p
+            .sets
+            .iter()
+            .find(|s| (s.start..=s.end).contains(&at) && Some(&s.id) != cur_set)
+            .map(|s| Selection::Set(s.id.clone()));
+    }
+
     let set = p.sets.iter().find(|s| (s.start..=s.end).contains(&at));
     let Some(set) = set else {
         return game.map(game_sel);
     };
-    let current = match selected {
-        Some(Selection::Set(id)) => Some(id),
-        Some(Selection::Game(id)) => {
-            let g = p.games.iter().find(|g| &g.id == id);
-            g.and_then(|g| g.set_id.as_ref())
-        }
-        None => None,
-    };
-    if current == Some(&set.id) {
+    if matches!(selected, Some(Selection::Set(id)) if id == &set.id) {
         if click_count >= 2 {
             return game
                 .filter(|g| g.set_id.as_ref() == Some(&set.id))
@@ -936,7 +948,7 @@ mod tests {
 
     /// `project` has set s1 with g1 0..100 and g2 120..200, and set s2 with g3 300..400.
     #[test]
-    fn a_ribbon_press_takes_the_set_then_double_click_takes_its_games() {
+    fn a_ribbon_press_follows_sets_and_switches_games_directly() {
         let p = project();
         let (set, game) = (
             |id: &str| Some(Selection::Set(id.into())),
@@ -950,14 +962,16 @@ mod tests {
             "single click inside the active set only seeks"
         );
         assert_eq!(ribbon_hit(&p, set("s1").as_ref(), 50.0, 2), game("g1"));
-        assert_eq!(ribbon_hit(&p, game("g1").as_ref(), 150.0, 1), None);
-        assert_eq!(ribbon_hit(&p, game("g1").as_ref(), 150.0, 2), game("g2"));
+        // With a game selected, clicking inside the same game seeks, while clicking any other game
+        // selects it immediately (same set or another set).
+        assert_eq!(ribbon_hit(&p, game("g1").as_ref(), 50.0, 1), None);
+        assert_eq!(ribbon_hit(&p, game("g1").as_ref(), 150.0, 1), game("g2"));
+        assert_eq!(ribbon_hit(&p, game("g1").as_ref(), 350.0, 1), game("g3"));
         assert_eq!(
-            ribbon_hit(&p, game("g1").as_ref(), 110.0, 2),
+            ribbon_hit(&p, game("g1").as_ref(), 110.0, 1),
             None,
-            "between games"
+            "gap inside same set just seeks"
         );
-        assert_eq!(ribbon_hit(&p, game("g1").as_ref(), 350.0, 1), set("s2"));
         assert_eq!(ribbon_hit(&p, set("s1").as_ref(), 250.0, 1), None, "dead time");
     }
 
