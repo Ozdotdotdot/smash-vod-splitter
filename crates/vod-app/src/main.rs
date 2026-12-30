@@ -148,6 +148,8 @@ struct VodSplitterApp {
     drag_offset: f64,
     /// Where the dragged handle is now. Becomes one trim when the button comes up.
     drag_cut: Option<(Edge, f64)>,
+    /// Whether the player was playing when a timeline scrub began, so releasing resumes it.
+    drag_was_playing: bool,
 
     open_requests: OpenRequests,
 
@@ -272,6 +274,7 @@ impl VodSplitterApp {
             drag: TimelineDrag::None,
             drag_offset: 0.0,
             drag_cut: None,
+            drag_was_playing: false,
             open_requests,
             onboarding_video: None,
             onboarding_size: 0,
@@ -805,6 +808,7 @@ impl VodSplitterApp {
             return;
         };
         let path = m.project.path.clone();
+        let saved_startgg = m.project.startgg_url.clone();
         let media = match ff.probe(&path) {
             Ok(m) => m,
             Err(e) => {
@@ -818,12 +822,17 @@ impl VodSplitterApp {
         let selected = self.selected.take();
         let model = self.model.take();
         self.close_project();
+        // Force a fresh Start.gg fetch + re-match after the new scan completes.
+        self.onboarding_bracket = None;
+        self.onboarding_bracket_url = None;
+        self.pending_startgg_url = saved_startgg;
         self.rescan_from = model.map(|m| (m, selected));
         self.start_scan(ff, path, media);
     }
 
     /// Puts the project that was being rescanned back on screen.
     fn return_from_rescan(&mut self, cx: &mut Context<Self>) {
+        self.pending_startgg_url = None;
         let Some((mut model, selected)) = self.rescan_from.take() else {
             return;
         };
@@ -949,6 +958,7 @@ impl VodSplitterApp {
         self.trim_auto_opened = false;
         self.drag = TimelineDrag::None;
         self.drag_cut = None;
+        self.drag_was_playing = false;
         self.player = None;
         self.textures.clear_all();
         self.model = None;
@@ -1075,7 +1085,7 @@ impl VodSplitterApp {
         if seek_to_start {
             if let Some((start, _)) = self.selected_range() {
                 if let Some(p) = &self.player {
-                    p.seek(start);
+                    p.seek_keep_playing(start);
                 }
             }
         }
@@ -1560,6 +1570,7 @@ impl VodSplitterApp {
             return;
         };
         let (start, end) = self.selected_range().unwrap_or_default();
+        self.drag_was_playing = self.player.as_ref().is_some_and(|p| p.is_playing());
         self.drag = drag;
         self.drag_cut = None;
         match drag {
@@ -1617,12 +1628,20 @@ impl VodSplitterApp {
 
     /// Ends the drag. A moved handle becomes one trim, or goes back when `keep` is false.
     fn release_timeline(&mut self, keep: bool, cx: &mut Context<Self>) {
-        self.drag = TimelineDrag::None;
+        let drag = std::mem::replace(&mut self.drag, TimelineDrag::None);
+        let was_playing = std::mem::take(&mut self.drag_was_playing);
         if let Some((edge, at)) = self.drag_cut.take() {
             if keep {
                 self.trim_selected(edge, at, cx);
             } else if let Some((s, e)) = self.selected_range() {
                 self.seek(if edge == Edge::Start { s } else { e });
+            }
+        } else if keep
+            && was_playing
+            && matches!(drag, TimelineDrag::Overview | TimelineDrag::ZoomScrub)
+        {
+            if let Some(p) = &self.player {
+                p.play();
             }
         }
         cx.notify();
