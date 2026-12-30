@@ -18,6 +18,7 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources/ffmpeg"
 cp "$BIN" "$APP/Contents/MacOS/vod-splitter"
 chmod +x "$APP/Contents/MacOS/vod-splitter"
 cp "$ROOT/packaging/macos/Info.plist" "$APP/Contents/Info.plist"
+cp "$ROOT/packaging/icons/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
 
 # Optional: bundle static ffmpeg & ffprobe if BUNDLE_FFMPEG_DIR is provided
 if [[ -n "${BUNDLE_FFMPEG_DIR:-}" && -x "$BUNDLE_FFMPEG_DIR/ffmpeg" && -x "$BUNDLE_FFMPEG_DIR/ffprobe" ]]; then

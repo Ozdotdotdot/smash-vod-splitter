@@ -1,0 +1,101 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <!-- macOS / Apple Health obsidian base -->
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#1E1E24"/>
+      <stop offset="55%" stop-color="#121216"/>
+      <stop offset="100%" stop-color="#0B0B0E"/>
+    </linearGradient>
+
+    <!-- Subtle top-center studio sheen -->
+    <radialGradient id="sheen" cx="50%" cy="14%" r="65%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.11"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Specular rim stroke -->
+    <linearGradient id="rim" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.22"/>
+      <stop offset="45%" stop-color="#FFFFFF" stop-opacity="0.07"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.03"/>
+    </linearGradient>
+
+    <!-- Set ribbon palette gradients (matching theme.rs set colors) -->
+    <linearGradient id="cBlue" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#60A5FA"/>
+      <stop offset="100%" stop-color="#2563EB"/>
+    </linearGradient>
+    <linearGradient id="cOrange" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#FB923C"/>
+      <stop offset="100%" stop-color="#EA580C"/>
+    </linearGradient>
+    <linearGradient id="cGreen" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#34D399"/>
+      <stop offset="100%" stop-color="#059669"/>
+    </linearGradient>
+    <linearGradient id="cAmber" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#FBBF24"/>
+      <stop offset="100%" stop-color="#D97706"/>
+    </linearGradient>
+
+    <!-- Soft drop shadow for the cut blade -->
+    <filter id="bladeShadow" x="-40%" y="-15%" width="180%" height="130%">
+      <feDropShadow dx="0" dy="8" stdDeviation="14" flood-color="#000000" flood-opacity="0.65"/>
+    </filter>
+    <!-- Soft outer icon shadow for macOS squircle -->
+    <filter id="tileShadow" x="-12%" y="-10%" width="124%" height="128%">
+      <feDropShadow dx="0" dy="18" stdDeviation="20" flood-color="#000000" flood-opacity="0.38"/>
+    </filter>
+  </defs>
+
+  <!-- macOS HIG safe-zone squircle (824x824 centered at 100,100, rx=186) -->
+  <g filter="url(#tileShadow)">
+    <rect x="100" y="100" width="824" height="824" rx="186" fill="url(#bg)"/>
+    <rect x="100" y="100" width="824" height="824" rx="186" fill="url(#sheen)"/>
+    <rect x="104" y="104" width="816" height="816" rx="182" fill="none" stroke="url(#rim)" stroke-width="5"/>
+  </g>
+
+  <!-- Subtle dark timeline recessed track -->
+  <rect x="176" y="376" width="672" height="272" rx="44" fill="#070709" fill-opacity="0.72" stroke="#FFFFFF" stroke-opacity="0.06" stroke-width="3"/>
+
+  <!-- Top subtle time ruler ticks inside the track -->
+  <g fill="#FFFFFF" fill-opacity="0.16">
+    <rect x="234" y="396" width="5" height="14" rx="2.5"/>
+    <rect x="314" y="396" width="5" height="10" rx="2.5"/>
+    <rect x="394" y="396" width="5" height="14" rx="2.5"/>
+    <rect x="474" y="396" width="5" height="10" rx="2.5"/>
+    <rect x="634" y="396" width="5" height="14" rx="2.5"/>
+    <rect x="714" y="396" width="5" height="10" rx="2.5"/>
+    <rect x="794" y="396" width="5" height="14" rx="2.5"/>
+  </g>
+
+  <!-- Left half of the split timeline (2 tournament sets: Blue + Orange) -->
+  <g>
+    <rect x="204" y="432" width="128" height="176" rx="26" fill="url(#cBlue)"/>
+    <!-- Subtle inner game hairline on Blue -->
+    <rect x="266" y="448" width="4" height="144" rx="2" fill="#0B0B0E" fill-opacity="0.28"/>
+
+    <rect x="348" y="432" width="176" height="176" rx="26" fill="url(#cOrange)"/>
+    <!-- Subtle inner game hairlines on Orange -->
+    <rect x="406" y="448" width="4" height="144" rx="2" fill="#0B0B0E" fill-opacity="0.28"/>
+    <rect x="466" y="448" width="4" height="144" rx="2" fill="#0B0B0E" fill-opacity="0.28"/>
+  </g>
+
+  <!-- Right half of the split timeline (2 tournament sets: Emerald + Amber, cleanly separated across the cut) -->
+  <g>
+    <rect x="582" y="432" width="142" height="176" rx="26" fill="url(#cGreen)"/>
+    <rect x="652" y="448" width="4" height="144" rx="2" fill="#0B0B0E" fill-opacity="0.28"/>
+
+    <rect x="740" y="432" width="80" height="176" rx="26" fill="url(#cAmber)"/>
+  </g>
+
+  <!-- Crisp precision split blade / caliper playhead slicing cleanly between Orange and Emerald -->
+  <g filter="url(#bladeShadow)">
+    <!-- Top playhead cap -->
+    <rect x="524" y="274" width="58" height="36" rx="14" fill="#F5F5F7"/>
+    <!-- Vertical luminous cut rail -->
+    <rect x="546" y="294" width="14" height="444" rx="7" fill="#F5F5F7"/>
+    <!-- Bottom anchor pill -->
+    <rect x="534" y="718" width="38" height="26" rx="11" fill="#F5F5F7"/>
+  </g>
+</svg>

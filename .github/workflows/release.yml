@@ -83,6 +83,14 @@ jobs:
           }
           Write-Host "Verified embedded PerMonitorV2 DPI manifest."
 
+          # Verify embedded app icon (resource ID 1) is present in vod-splitter.exe
+          Add-Type -AssemblyName System.Drawing
+          $ico = [System.Drawing.Icon]::ExtractAssociatedIcon((Resolve-Path $exe).Path)
+          if ($null -eq $ico -or $ico.Width -lt 16) {
+            throw "Embedded Windows app icon not found in vod-splitter.exe!"
+          }
+          Write-Host "Verified embedded Windows app icon ($($ico.Width)x$($ico.Height))."
+
           # Verify WinRT OCR types load cleanly in PowerShell 5.1
           powershell.exe -NoProfile -NonInteractive -Command '
             Add-Type -AssemblyName System.Runtime.WindowsRuntime

@@ -8,6 +8,8 @@
     <string>Smash VOD Splitter</string>
     <key>CFBundleExecutable</key>
     <string>vod-splitter</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
     <string>dev.vodsplitter.SmashVodSplitter</string>
     <key>CFBundleInfoDictionaryVersion</key>
